@@ -3,7 +3,7 @@
 import asyncio
 import json
 import logging
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -174,6 +174,8 @@ def test_the_client_saves_the_day(tmp_path, monkeypatch) -> None:
 
     client, _tones = toned_client(tmp_path, monkeypatch, None)
     client.summary_workflow.engine = Engine()
+    # The 22:30 KST run of that day; on the wall clock its 40-day cleanup would drop the day.
+    client.clock = lambda: datetime(2026, 10, 26, 13, 30, tzinfo=UTC)
     store = SQLiteDietStore(client.settings.database_path)
     client.diets = store
     channel = SimpleNamespace(send=AsyncMock())

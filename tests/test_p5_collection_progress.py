@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import discord
 import pytest
 
+from yoyackbot import watch_store
 from yoyackbot.backfill import (
     NOT_READY_NOTICE,
     BackfillError,
@@ -39,6 +40,14 @@ from yoyackbot.watch_store import SQLiteWatchStore
 
 NOW = datetime(2026, 10, 2, 12, tzinfo=UTC)
 SECRET = "합성 비밀 원문"
+
+
+@pytest.fixture(autouse=True)
+def runs_start_at_now(monkeypatch) -> None:
+    """A new run's 30-day cutoff comes from the wall clock; pin it to NOW so the
+    synthetic messages stay inside it however long after NOW the suite runs."""
+    now_ns = int(NOW.timestamp()) * 1_000_000_000
+    monkeypatch.setattr(watch_store, "time", SimpleNamespace(time_ns=lambda: now_ns))
 
 
 def message(when: datetime, number: int) -> SimpleNamespace:
