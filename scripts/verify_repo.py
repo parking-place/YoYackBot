@@ -30,7 +30,7 @@ def main() -> None:
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     package = (REPO / "src/yoyackbot/__init__.py").read_text(encoding="utf-8")
-    assert version == project["project"]["version"] == "1.4.4.5"
+    assert version == project["project"]["version"] == "1.4.4.6"
     assert f'__version__ = "{version}"' in package
 
     matrix = (PLAN / "TEST_MATRIX.md").read_text()
@@ -456,6 +456,19 @@ def main() -> None:
     assert len(edit_rows) == 2
     edit_done = sum("| DONE |" in row for row in edit_rows)
 
+    marine = PLAN / "1.4.4f"
+    assert (marine / "01-marine.md").is_file()
+    marine_checks = re.findall(
+        r"^\| `(T144f-P1-[AB])` \|", (marine / "TEST_MATRIX.md").read_text(), re.MULTILINE
+    )
+    assert sorted(marine_checks) == ["T144f-P1-A", "T144f-P1-B"]
+    marine_rows = [
+        line for line in (marine / "STATUS.md").read_text().splitlines()
+        if line.startswith("| [1.4.4f-P1]")
+    ]
+    assert len(marine_rows) == 1
+    marine_done = int("| DONE |" in marine_rows[0])
+
     for document in [REPO / "README.md", *PLAN.rglob("*.md")]:
         text = document.read_text()
         assert text.count("```") % 2 == 0, f"unclosed fence: {document}"
@@ -503,7 +516,8 @@ def main() -> None:
         f"1.4.4b {terra_done}/2 phases, {len(terra_checks)} checks; "
         f"1.4.4c {medium_done}/2 phases, {len(medium_checks)} checks; "
         f"1.4.4d {resume_done}/2 phases, {len(resume_checks)} checks; "
-        f"1.4.4e {edit_done}/2 phases, {len(edit_checks)} checks"
+        f"1.4.4e {edit_done}/2 phases, {len(edit_checks)} checks; "
+        f"1.4.4f {marine_done}/1 phase, {len(marine_checks)} checks"
     )
 
 

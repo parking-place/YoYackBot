@@ -105,7 +105,8 @@ def test_open_edit_save_and_reset(tmp_path, caplog) -> None:
         select = item(view, PresetSelect)
         assert [o.label for o in select.options] == [
             "기본", "사극 양반체", "해적 선장", "뉴스 앵커", "MZ 반말", "츤데레", "군대 행정병",
-            "중2병 흑염룡", "스포츠 중계", "AI 비서", "까칠한 아가씨", "사용자정의"]
+            "중2병 흑염룡", "스포츠 중계", "AI 비서", "까칠한 아가씨", "해병", "사용자정의"]
+        assert select.options[-2].description.startswith("🫡 악! 해병님!")
         assert [o.value for o in select.options if o.default] == ["default"]
         assert [child.label for child in view.children[1:]] == ["닫기"]
         click = interaction()
