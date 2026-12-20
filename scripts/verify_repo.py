@@ -30,7 +30,7 @@ def main() -> None:
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     package = (REPO / "src/yoyackbot/__init__.py").read_text(encoding="utf-8")
-    assert version == project["project"]["version"] == "1.4.4.4"
+    assert version == project["project"]["version"] == "1.4.4.5"
     assert f'__version__ = "{version}"' in package
 
     matrix = (PLAN / "TEST_MATRIX.md").read_text()
@@ -443,6 +443,19 @@ def main() -> None:
     assert len(resume_rows) == 2
     resume_done = sum("| DONE |" in row for row in resume_rows)
 
+    edits = PLAN / "1.4.4e"
+    assert len(sorted(edits.glob("0[1-2]-*.md"))) == 2, "1.4.4e: expected two phase documents"
+    edit_checks = re.findall(
+        r"^\| `(T144e-P[1-2]-[AB])` \|", (edits / "TEST_MATRIX.md").read_text(), re.MULTILINE
+    )
+    assert len(edit_checks) == len(set(edit_checks)) == 4
+    edit_rows = [
+        line for line in (edits / "STATUS.md").read_text().splitlines()
+        if re.match(r"^\| \[1\.4\.4e-P[1-2]\]", line)
+    ]
+    assert len(edit_rows) == 2
+    edit_done = sum("| DONE |" in row for row in edit_rows)
+
     for document in [REPO / "README.md", *PLAN.rglob("*.md")]:
         text = document.read_text()
         assert text.count("```") % 2 == 0, f"unclosed fence: {document}"
@@ -489,7 +502,8 @@ def main() -> None:
         f"1.4.4a {cli_done}/2 phases, {len(cli_checks)} checks; "
         f"1.4.4b {terra_done}/2 phases, {len(terra_checks)} checks; "
         f"1.4.4c {medium_done}/2 phases, {len(medium_checks)} checks; "
-        f"1.4.4d {resume_done}/2 phases, {len(resume_checks)} checks"
+        f"1.4.4d {resume_done}/2 phases, {len(resume_checks)} checks; "
+        f"1.4.4e {edit_done}/2 phases, {len(edit_checks)} checks"
     )
 
 
