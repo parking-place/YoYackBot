@@ -100,8 +100,6 @@ class SummaryWorkflow:
                 metrics.queue_ms = max(0, round((time.monotonic() - waiting_since) * 1000))
             async with slot:
                 timing.mark("queued")
-                if not await can_continue():
-                    raise JobInvalidated
                 return await self._run_model_guarded(
                     messages, channel_name=channel_name, trigger_message_id=trigger_message_id,
                     mode=mode, request_note=request_note, channel=channel, lease=lease,
@@ -278,9 +276,9 @@ class SummaryWorkflow:
         except JobInvalidated:
             metrics.outcome = "invalidated"
             await send_notice(idiom.INVALIDATED_NOTICE)
-        except BackfillNotReady:
+        except BackfillNotReady as exc:
             metrics.outcome = "not_ready"
-            await send_notice(idiom.NOT_READY_NOTICE)
+            await send_notice(exc.idiom_notice or idiom.NOT_READY_NOTICE)
         except (CollectionError, CollectionUnavailable, HistoryError, CountError, LongRangeError,
                 MessageStoreError, WatchStoreError):
             metrics.outcome = "history_error"
@@ -361,6 +359,7 @@ class SummaryWorkflow:
                 return False
             if self.readiness is not None and not await self.readiness(guild_id, channel_id):
                 raise BackfillNotReady("Cache or Gateway is no longer ready")
+            await self.collector.validate_selection(guild_id, channel_id, generation, messages)
             return True
 
         posted = False
@@ -369,12 +368,16 @@ class SummaryWorkflow:
                 metrics.outcome = "not_ready"
                 await send_notice(self_roast.NOT_READY)
                 return
-            messages = await asyncio.to_thread(
+            generation = await self.collector.generation(guild_id, channel_id)
+            if generation is None:
+                raise BackfillNotReady("Cache is no longer ready")
+            messages = tuple(await asyncio.to_thread(
                 self.collector.messages.by_author, guild_id, channel_id, user_id,
                 accepted_at - timedelta(days=self_roast.RECENT_DAYS), accepted_at,
                 self_roast.RECENT_LIMIT,
-            )
+            ))
             metrics.messages = len(messages)
+            await self.collector.validate_selection(guild_id, channel_id, generation, messages)
             if len(messages) < self_roast.MIN_MESSAGES:
                 metrics.outcome = "too_few"
                 await send_notice(self_roast.TOO_FEW)
@@ -417,10 +420,10 @@ class SummaryWorkflow:
         except JobInvalidated:
             metrics.outcome = "invalidated"
             await send_notice(idiom.INVALIDATED_NOTICE)
-        except BackfillNotReady:
+        except BackfillNotReady as exc:
             metrics.outcome = "not_ready"
-            await send_notice(self_roast.NOT_READY)
-        except (MessageStoreError, ConversationTooLarge):
+            await send_notice(exc.notice or self_roast.NOT_READY)
+        except (CollectionUnavailable, MessageStoreError, ConversationTooLarge, LongRangeError):
             metrics.outcome = "history_error"
             await send_notice(self_roast.FAILED)
         except (CodexRunError, InputFileError):
@@ -454,6 +457,8 @@ class SummaryWorkflow:
     ) -> T:
         """The shared queue slot, then the model call cancelled if the channel stops being valid."""
         async def guarded() -> T:
+            if not await can_continue():
+                raise JobInvalidated
             started = time.monotonic()
             task = asyncio.create_task(call())
             try:
@@ -474,8 +479,6 @@ class SummaryWorkflow:
         slot = await self.queue.acquire(guild_id=guild_id, size_hint=size)
         async with slot:
             timing.mark("queued")
-            if not await can_continue():
-                raise JobInvalidated
             return await guarded()
 
     async def _fast(
@@ -680,9 +683,11 @@ class SummaryWorkflow:
             if metrics.model_result == "running":
                 metrics.model_result = "cancelled"
             await send_notice(INVALIDATED_NOTICE)
-        except BackfillNotReady:
+        except BackfillNotReady as exc:
             metrics.outcome = "not_ready"
-            await send_notice(NOT_READY_NOTICE)
+            if metrics.model_result == "running":
+                metrics.model_result = "cancelled"
+            await send_notice(exc.notice or NOT_READY_NOTICE)
         except (CollectionError, CollectionUnavailable, HistoryError, CountError, LongRangeError,
                 MessageStoreError, WatchStoreError):
             metrics.outcome = "history_error"
@@ -710,12 +715,16 @@ class SummaryWorkflow:
                 USAGE_EXHAUSTED_NOTICE if exc.kind is CodexFailure.USAGE_LIMIT
                 else message_for(FailureKind.MODEL)
             )
-        except PartialPublicationError:
+        except PartialPublicationError as exc:
             metrics.outcome = "post_error"
             metrics.post_result = "partial"
             metrics.error_kind = "send"
             metrics.failure_detail = "send"
-            await send_notice(message_for(FailureKind.SEND))
+            cause = exc.__cause__
+            if isinstance(cause, BackfillNotReady) and cause.notice:
+                await send_notice(cause.notice)
+            else:
+                await send_notice(message_for(FailureKind.SEND))
         except QueueFull:
             metrics.outcome = "queue_full"
             metrics.error_kind = "queue"
