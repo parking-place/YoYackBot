@@ -6,7 +6,7 @@
 
 | 단계 | 목표 | 상태 |
 |---|---|---|
-| [P1](01-edits.md) | 중복 생략, 단건 복구, 요약 범위 보호 | PUSH_PENDING |
+| [P1](01-edits.md) | 중복 생략, 단건 복구, 요약 범위 보호 | DONE |
 | [P2](02-apply.md) | 설치·복귀 검증과 서버 적용 | PLANNED |
 
 [계약](CONTRACT.md) · [검사](TEST_MATRIX.md) · [진행 상황](STATUS.md) · [Git 절차](../GIT_WORKFLOW.md)
