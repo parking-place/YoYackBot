@@ -41,6 +41,7 @@
 - [1.4.4b 식단·운동 평가에 GPT-6.1 Terra](Plans/0.DevelopPhase/1.4.4b/README.md)
 - [1.4.4c 식단·운동 평가 추론 강도 medium 고정](Plans/0.DevelopPhase/1.4.4c/README.md)
 - [1.4.4d 재연결 시 요약 복구 최적화](Plans/0.DevelopPhase/1.4.4d/README.md)
+- [1.4.4e 메시지 수정 단건 확인](Plans/0.DevelopPhase/1.4.4e/README.md)
 - [프로젝트 비평·버그·기능 제안](Plans/1.Improvements/README.md)
 - [단계별 진행 상태](Plans/0.DevelopPhase/STATUS.md)
 - [각 단계의 GitHub 업로드 완료 규칙](Plans/0.DevelopPhase/GIT_WORKFLOW.md)
