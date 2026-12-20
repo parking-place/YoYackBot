@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 import discord
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+RESUME_LOOKBACK = timedelta(seconds=60)
 
 
 def _us(value: datetime) -> int:
@@ -105,3 +106,66 @@ def reset_recheck(
         cursor=before_id,
     )
     return True
+
+
+def resume_recheck(
+    connection: sqlite3.Connection, guild_id: int, channel_id: int, *,
+    start: datetime, end: datetime, retention_days: int,
+) -> None:
+    """Check recent arrivals after a confirmed replay without losing unfinished work."""
+    key = (guild_id, channel_id)
+    row = connection.execute(
+        "SELECT token, started_us, phase, overlap_start_us, verified_us, "
+        "first_watch AND ready_notice_id IS NULL, blocked_reason "
+        "FROM backfill_state WHERE guild_id=? AND channel_id=?", key,
+    ).fetchone()
+    if row is None:
+        reset_recheck(connection, *key, now=end, retention_days=retention_days, reason="missing")
+        return
+    token, started, phase, overlap, verified, awaiting_notice, blocked = row
+    end_us = _us(end)
+    generation = max(end_us, started + 1)
+    if phase == "history":
+        # The existing cursor still covers the past. Its eventual overlap covers this gap.
+        # Freeze the original upper bound and fence out pages fetched before this resume.
+        connection.execute(
+            "UPDATE backfill_state SET finished_us=COALESCE(finished_us, started_us), "
+            "started_us=? WHERE guild_id=? AND channel_id=?", (generation, *key),
+        )
+        connection.execute(
+            "UPDATE backfill_progress SET run_started_us=? WHERE guild_id=? AND channel_id=? "
+            "AND token=? AND run_started_us=?", (generation, *key, token, started),
+        )
+        return
+
+    floor = _us(end - timedelta(days=retention_days))
+    pending = connection.execute(
+        "SELECT MIN(start_us) FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
+        "AND end_us>?", (*key, floor),
+    ).fetchone()[0]
+    if (phase == "ready" and (
+        pending is not None or verified is None or awaiting_notice or blocked is not None
+    )) or (phase == "overlap" and overlap is None):
+        reset_recheck(connection, *key, now=end, retention_days=retention_days, reason="pending")
+        return
+
+    # An overlap already has a verified history prefix. Extend the unfinished tail,
+    # even if another RESUMED arrives before the last page has committed.
+    lower = _us(start - RESUME_LOOKBACK)
+    if phase == "overlap":
+        lower = min(lower, overlap)
+    lower = max(lower, floor)
+    cursor = discord.utils.time_snowflake(end, high=True) + 1
+    connection.execute(
+        "UPDATE backfill_state SET phase='overlap', started_us=?, finished_us=?, "
+        "overlap_start_us=?, overlap_before_id=?, verified_us=NULL "
+        "WHERE guild_id=? AND channel_id=?", (generation, end_us, lower, cursor, *key),
+    )
+    connection.execute("DELETE FROM coverage_recheck WHERE guild_id=? AND channel_id=?", key)
+    connection.execute(
+        "INSERT INTO coverage_recheck (guild_id, channel_id, start_us, end_us, reason) "
+        "VALUES (?, ?, ?, ?, 'gateway_resume')", (*key, lower, end_us),
+    )
+    start_progress(
+        connection, *key, token=token, started_us=generation, kind="resume", cursor=cursor,
+    )

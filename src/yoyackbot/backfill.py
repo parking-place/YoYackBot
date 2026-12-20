@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from aiohttp import ClientError
 
-from yoyackbot.backfill_state import advance_progress, reset_recheck
+from yoyackbot.backfill_state import advance_progress, reset_recheck, resume_recheck
 from yoyackbot.domain import MessageRecord
 from yoyackbot.history import DiscordHistorySource, HistoryPageSource
 from yoyackbot.message_store import SQLiteMessageStore, _microseconds
@@ -417,6 +417,23 @@ class SQLiteBackfillStore:
         except sqlite3.Error as exc:
             raise BackfillError("Unable to schedule connection-gap check") from exc
 
+    def schedule_resume(self, *, start: datetime, end: datetime) -> int:
+        """Reserve the short overlap atomically across watches after Gateway replay."""
+        try:
+            with self.watches._connection() as connection, connection:
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    "SELECT guild_id, channel_id FROM watched_channels"
+                ).fetchall()
+                for guild_id, channel_id in rows:
+                    resume_recheck(
+                        connection, guild_id, channel_id, start=start, end=end,
+                        retention_days=self.retention_days,
+                    )
+                return len(rows)
+        except sqlite3.Error as exc:
+            raise BackfillError("Unable to reserve resume verification") from exc
+
     def history_boundary(self, state: BackfillState, *, at: datetime) -> int:
         try:
             with self.watches._connection() as connection:
@@ -549,6 +566,15 @@ def _record(message: discord.Message, guild_id: int, channel_id: int) -> Message
     )
 
 
+@dataclass(frozen=True)
+class HistoryPage:
+    records: tuple[MessageRecord, ...]
+    next_cursor: int
+    lower_id: int
+    fetched_after_us: int
+    exhausted: bool
+
+
 class InitialBackfill:
     def __init__(
         self, store: SQLiteBackfillStore,
@@ -575,6 +601,30 @@ class InitialBackfill:
         """Import one bounded page so other watched channels can make progress."""
         if state.phase not in {"history", "overlap"}:
             return False
+        start = state.cutoff_us if state.phase == "history" else state.overlap_start_us
+        page = await self.read_page(
+            channel, state, before=state.cursor,
+            start_us=start if start is not None else state.started_us,
+            end_us=state.finished_us if state.finished_us is not None else state.started_us,
+            can_continue=can_continue,
+        )
+        next_phase = (
+            ("overlap" if state.phase == "history" else "ready")
+            if page.exhausted else state.phase
+        )
+        return await asyncio.to_thread(
+            self.store.save_page, state, page.records,
+            next_cursor=page.next_cursor, next_phase=next_phase,
+            finished_at=self.clock() if next_phase == "overlap" else None,
+            cached_at=self.clock(), fetched_after_us=page.fetched_after_us,
+            reconcile_lower_id=page.lower_id, clock=self.clock,
+        )
+
+    async def read_page(
+        self, channel: discord.TextChannel, state: BackfillState, *,
+        before: int, start_us: int, end_us: int, can_continue: Callable[[], bool] | None,
+    ) -> HistoryPage:
+        """Read and validate one History page for both foreground recovery and idle audits."""
         if (
             getattr(channel, "type", None) is not discord.ChannelType.text
             or getattr(channel, "id", None) != state.channel_id
@@ -584,18 +634,13 @@ class InitialBackfill:
         fetched_after_us = await asyncio.to_thread(
             self.store.history_boundary, state, at=self.clock(),
         )
-        lower_us = max(
-            state.cutoff_us if state.phase == "history"
-            else state.overlap_start_us if state.overlap_start_us is not None else state.started_us,
-            _us(self.clock() - timedelta(days=self.retention_days)),
-        )
-        upper_us = state.finished_us if state.finished_us is not None else state.started_us
+        lower_us = max(start_us, _us(self.clock() - timedelta(days=self.retention_days)))
         lower_id = discord.utils.time_snowflake(_at(lower_us))
         try:
             page = (
                 await self.source.fetch_page(
-                    channel, before=state.cursor, limit=self.page_size, after=lower_id - 1,
-                ) if lower_us < upper_us else []
+                    channel, before=before, limit=self.page_size, after=lower_id - 1,
+                ) if lower_us < end_us and before > lower_id else []
             )
         except discord.HTTPException as exc:
             if exc.status in {401, 403, 404}:
@@ -609,7 +654,7 @@ class InitialBackfill:
         if can_continue is not None and not can_continue():
             raise BackfillError("History access changed", retryable=False, kind="permission")
         if len(page) > self.page_size or any(
-            message.id >= state.cursor
+            message.id >= before
             or getattr(message.channel, "id", None) != state.channel_id
             or getattr(getattr(message, "guild", None), "id", None) != state.guild_id
             for message in page
@@ -621,24 +666,14 @@ class InitialBackfill:
         lower_us = max(lower_us, _us(self.clock() - timedelta(days=self.retention_days)))
         records = tuple(
             record for message in page
-            if lower_us <= _us(message.created_at) < upper_us
+            if lower_us <= _us(message.created_at) < end_us
             if (record := _record(message, state.guild_id, state.channel_id)) is not None
         )
         oldest_us = _us(page[-1].created_at) if page else 0
         exhausted = len(page) < self.page_size or oldest_us < lower_us
-        next_phase = (
-            ("overlap" if state.phase == "history" else "ready")
-            if exhausted else state.phase
-        )
-        next_cursor = page[-1].id if page else state.cursor
-        return await asyncio.to_thread(
-            self.store.save_page, state, records,
-            next_cursor=next_cursor, next_phase=next_phase,
-            finished_at=self.clock() if next_phase == "overlap" else None,
-            cached_at=self.clock(),
-            fetched_after_us=fetched_after_us,
-            reconcile_lower_id=lower_id if exhausted else page[-1].id,
-            clock=self.clock,
+        return HistoryPage(
+            records, page[-1].id if page else before,
+            lower_id if exhausted else page[-1].id, fetched_after_us, exhausted,
         )
 
 
