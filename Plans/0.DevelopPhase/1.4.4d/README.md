@@ -11,6 +11,6 @@
 | 단계 | 범위 | 상태 |
 |---|---|---|
 | [P1](01-resume.md) | 짧은 복귀·진척 보존·백그라운드 대조 | DONE |
-| [P2](02-apply.md) | 패키지·회귀·운영 반영과 복귀 | IN_PROGRESS |
+| [P2](02-apply.md) | 패키지·회귀·운영 반영과 복귀 | PUSH_PENDING |
 
 [계약](CONTRACT.md) · [검증 목록](TEST_MATRIX.md) · [상태](STATUS.md) · [공통 Git 규칙](../GIT_WORKFLOW.md)
