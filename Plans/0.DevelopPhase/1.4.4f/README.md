@@ -6,6 +6,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-marine.md) | 메뉴·전용 안내·검증·운영 반영 | PUSH_PENDING |
+| [P1](01-marine.md) | 메뉴·전용 안내·검증·운영 반영 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
