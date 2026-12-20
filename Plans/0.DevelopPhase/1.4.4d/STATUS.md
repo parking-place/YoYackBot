@@ -4,5 +4,5 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4d-P1](01-resume.md) | 재개 복구와 유휴 대조 | IN_PROGRESS | 미실행 |
+| [1.4.4d-P1](01-resume.md) | 재개 복구와 유휴 대조 | PUSH_PENDING | C `93c70a1` · [검증 기록](../evidence/1.4.4d-P1.md) |
 | [1.4.4d-P2](02-apply.md) | 회귀·운영 반영 | PLANNED | P1 이후 |
