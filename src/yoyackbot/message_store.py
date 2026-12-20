@@ -1,11 +1,13 @@
 """Guild-scoped SQLite message and coverage storage."""
 
 import sqlite3
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
+from threading import Lock
 
 from yoyackbot.backfill_state import reset_recheck
 from yoyackbot.coverage import missing_intervals
@@ -105,6 +107,23 @@ class SQLiteMessageStore:
         self.path = path
         self.retention_days = retention_days
         self.clock = clock or (lambda: datetime.now(UTC))
+        self._edit_counts: Counter[str] = Counter()
+        self._edit_lock = Lock()
+
+    @contextmanager
+    def _count_edits(self) -> Iterator[Counter[str]]:
+        """Publish aggregate Gateway outcomes only after a successful commit."""
+        counts: Counter[str] = Counter()
+        yield counts
+        if counts:
+            with self._edit_lock:
+                self._edit_counts.update(counts)
+
+    def drain_edit_counts(self) -> dict[str, int]:
+        with self._edit_lock:
+            counts = dict(self._edit_counts)
+            self._edit_counts.clear()
+            return counts
 
     def _cutoff_us(self) -> int:
         return _microseconds(self.clock() - timedelta(days=self.retention_days))
@@ -289,7 +308,7 @@ class SQLiteMessageStore:
     ) -> bool:
         """Serialize watch revision check and write against concurrent removal."""
         try:
-            with self._connection() as connection, connection:
+            with self._count_edits() as counts, self._connection() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 version = connection.execute(
                     "SELECT version FROM guild_watch_meta WHERE guild_id=?", (record.guild_id,)
@@ -305,21 +324,25 @@ class SQLiteMessageStore:
                 cutoff_us = self._cutoff_us()
                 if _microseconds(record.created_at) < cutoff_us:
                     return False
-                if record.edited_at is None:
-                    current = connection.execute(
-                        "SELECT content FROM messages "
-                        "WHERE guild_id=? AND channel_id=? AND message_id=?",
-                        (record.guild_id, record.channel_id, record.message_id),
-                    ).fetchone()
-                    if current is not None and current[0] != record.content:
-                        self._unknown_edit(
-                            connection, record.guild_id, record.channel_id, record.message_id,
-                            cached_at=cached_at,
-                        )
-                        return False
-                return self._upsert(
+                key = (record.guild_id, record.channel_id, record.message_id)
+                current = connection.execute(
+                    "SELECT m.content, m.edited_at_us, p.message_id FROM messages m "
+                    "LEFT JOIN pending_edits p USING (guild_id, channel_id, message_id) "
+                    "WHERE m.guild_id=? AND m.channel_id=? AND m.message_id=?", key,
+                ).fetchone()
+                if record.edited_at is None and current is not None:
+                    counts[self._unknown_edit(
+                        connection, *key, cached_at=cached_at, changed=current[0] != record.content,
+                    )] += 1
+                    return False
+                written = self._upsert(
                     connection, record, max(cached_at, self.clock()), cutoff_us=cutoff_us,
                 )
+                if written and current is not None and current[2] is not None and (
+                    current[1] is None or _microseconds(record.edited_at) > current[1]
+                ):
+                    counts["cancelled"] += 1
+                return written
         except sqlite3.Error as exc:
             raise _store_error("Watched message write failed", exc) from exc
 
@@ -335,21 +358,23 @@ class SQLiteMessageStore:
     ) -> bool:
         """Apply a raw edit only to a message already known to be human and watched."""
         try:
-            with self._connection() as connection, connection:
+            with self._count_edits() as counts, self._connection() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 current = connection.execute(
-                    "SELECT created_at_us, edited_at_us FROM messages "
-                    "WHERE guild_id=? AND channel_id=? AND message_id=? "
+                    "SELECT m.created_at_us, m.edited_at_us, m.content, p.message_id "
+                    "FROM messages m LEFT JOIN pending_edits p USING (guild_id, channel_id, message_id) "
+                    "WHERE m.guild_id=? AND m.channel_id=? AND m.message_id=? "
                     "AND EXISTS (SELECT 1 FROM watched_channels w "
-                    "WHERE w.guild_id=messages.guild_id AND w.channel_id=messages.channel_id)",
+                    "WHERE w.guild_id=m.guild_id AND w.channel_id=m.channel_id)",
                     (guild_id, channel_id, message_id),
                 ).fetchone()
                 if current is None or current[0] < self._cutoff_us():
                     return False
                 if edited_at is None:
-                    self._unknown_edit(
+                    counts[self._unknown_edit(
                         connection, guild_id, channel_id, message_id, cached_at=cached_at,
-                    )
+                        changed=current[2] != content,
+                    )] += 1
                     return False
                 edited_us = _microseconds(edited_at)
                 if edited_us < current[0] or (
@@ -374,31 +399,32 @@ class SQLiteMessageStore:
                 )
                 if cursor.rowcount == 1:
                     self._record_observation(connection, observed_us)
+                    if current[3] is not None:
+                        counts["cancelled"] += 1
                 return cursor.rowcount == 1
         except sqlite3.Error as exc:
             raise _store_error("Message edit failed", exc) from exc
 
     def _unknown_edit(
         self, connection: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int,
-        *, cached_at: datetime,
-    ) -> None:
-        """Keep ambiguous content and invalidate in-flight History in the same transaction."""
-        if reset_recheck(
-            connection, guild_id, channel_id, now=self.clock(),
-            retention_days=self.retention_days, reason="unknown_edit_timestamp",
-        ):
-            observed_us = self._history_boundary(
-                connection, guild_id, channel_id, max(cached_at, self.clock()),
-            )
-            connection.execute(
-                "UPDATE messages SET cached_at_us=MAX(cached_at_us, ?) "
-                "WHERE guild_id=? AND channel_id=? AND message_id=?",
-                (
-                    observed_us,
-                    guild_id, channel_id, message_id,
-                ),
-            )
-            self._record_observation(connection, observed_us)
+        *, cached_at: datetime, changed: bool,
+    ) -> str:
+        """Protect this row from older History pages without restarting their cursor."""
+        from yoyackbot.edit_store import queue_edit
+
+        now = self.clock()
+        observed_us = self._history_boundary(
+            connection, guild_id, channel_id, max(cached_at, now),
+        )
+        connection.execute(
+            "UPDATE messages SET cached_at_us=? "
+            "WHERE guild_id=? AND channel_id=? AND message_id=?",
+            (observed_us, guild_id, channel_id, message_id),
+        )
+        self._record_observation(connection, observed_us)
+        if not changed:
+            return "same"
+        return queue_edit(self, connection, guild_id, channel_id, message_id, now, observed_us)
 
     def delete_many(self, guild_id: int, channel_id: int, message_ids: set[int]) -> int:
         """Delete scoped IDs in bounded batches without needing message bodies."""
@@ -409,7 +435,7 @@ class SQLiteMessageStore:
         deleted = 0
         ordered = sorted(message_ids)
         try:
-            with self._connection() as connection, connection:
+            with self._count_edits() as counts, self._connection() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
                 watched = connection.execute(
                     "SELECT 1 FROM watched_channels WHERE guild_id=? AND channel_id=?",
@@ -428,6 +454,12 @@ class SQLiteMessageStore:
                 for offset in range(0, len(ordered), 500):
                     batch = ordered[offset : offset + 500]
                     placeholders = ",".join("?" for _ in batch)
+                    cancelled = connection.execute(
+                        "SELECT COUNT(*) FROM pending_edits WHERE guild_id=? AND channel_id=? "
+                        f"AND message_id IN ({placeholders})", (guild_id, channel_id, *batch),
+                    ).fetchone()[0]
+                    if cancelled:
+                        counts["cancelled"] += cancelled
                     cursor = connection.execute(
                         "DELETE FROM messages WHERE guild_id=? AND channel_id=? "
                         f"AND message_id IN ({placeholders})",

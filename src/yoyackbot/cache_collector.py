@@ -17,9 +17,31 @@ from yoyackbot.message_store import SQLiteMessageStore
 from yoyackbot.range_collection import CollectionError, CollectionFailure
 from yoyackbot.watch_store import SQLiteWatchStore, WatchStoreError
 
+# One debounce window, a worker tick and a short HTTP allowance.
+EDIT_WAIT_SECONDS = 3.5
+
 
 class BackfillNotReady(CollectionUnavailable):
     """The first full collection or a gap repair has not completed."""
+
+    notice: str | None = None
+    idiom_notice: str | None = None
+
+
+class SelectionNotReady(BackfillNotReady):
+    """Only the messages chosen for this request are pending or stale."""
+
+    def __init__(self, *, pending: bool) -> None:
+        super().__init__("A selected message is pending or has changed")
+        self.pending = pending
+        self.notice = (
+            "✏️ 선택한 대화에 수정 여부를 확인 중인 메시지가 있소. 잠시 후 다시 시도하시오."
+            if pending else "✏️ 선택한 대화가 수정되거나 삭제되었소. 다시 시도하시오."
+        )
+        self.idiom_notice = (
+            "✏️ 최근 대화에 수정 여부를 확인 중인 메시지가 있어. 잠시 뒤에 다시 불러줘."
+            if pending else "✏️ 최근 대화가 수정되거나 삭제됐어. 다시 불러줘."
+        )
 
 
 @dataclass(frozen=True)
@@ -50,13 +72,18 @@ class CacheOnlyCollector:
     def cutoff(self) -> datetime:
         return self.clock() - timedelta(days=self.retention_days)
 
-    async def generation(self, guild_id: int, channel_id: int) -> tuple[str, int] | None:
+    async def generation(
+        self, guild_id: int, channel_id: int, *, selected: tuple[MessageRecord, ...] = (),
+    ) -> tuple[str, int] | None:
         """Read phase, validation generation and pending ranges in one DB snapshot."""
         try:
             state, generation, pending = await asyncio.to_thread(
                 self.backfills.readiness_snapshot, guild_id, channel_id, cutoff=self.cutoff(),
+                selected=selected,
             )
         except BackfillError as exc:
+            if exc.kind in ("edit_pending", "selection_changed"):
+                raise SelectionNotReady(pending=exc.kind == "edit_pending") from exc
             raise CollectionUnavailable("Cache verification state is unavailable") from exc
         if not summary_ready(state) or pending:
             return None
@@ -71,8 +98,10 @@ class CacheOnlyCollector:
         self, guild_id: int, channel_id: int,
         generation: tuple[str, int] | None, messages: tuple[MessageRecord, ...],
     ) -> None:
-        """Do not send a pre-reconnect or newly expired selection to the model/publication."""
-        if generation is None or await self.generation(guild_id, channel_id) != generation:
+        """Protect the model and publisher against edits, deletes, reconnects and expiry."""
+        if generation is None or await self.generation(
+            guild_id, channel_id, selected=messages,
+        ) != generation:
             raise BackfillNotReady("Cache verification changed during this request")
         cutoff = self.cutoff()
         if any(message.created_at < cutoff for message in messages):
@@ -82,6 +111,22 @@ class CacheOnlyCollector:
         self, channel: discord.TextChannel, *, guild_id: int, channel_id: int,
         request: RangeRequest,
         can_continue: Callable[[], Awaitable[bool]] | None = None,
+    ) -> CollectionOutcome:
+        """Give only affected requests one chance to reselect before model admission."""
+        try:
+            return await self._select(
+                channel, guild_id, channel_id, request, can_continue,
+            )
+        except SelectionNotReady as exc:
+            if not exc.pending:
+                raise
+        await asyncio.sleep(EDIT_WAIT_SECONDS)
+        # Re-read even for count requests: a confirmed deletion changes the Nth message.
+        return await self._select(channel, guild_id, channel_id, request, can_continue)
+
+    async def _select(
+        self, channel: discord.TextChannel, guild_id: int, channel_id: int,
+        request: RangeRequest, can_continue: Callable[[], Awaitable[bool]] | None,
     ) -> CollectionOutcome:
         if (
             getattr(channel, "type", None) is not discord.ChannelType.text
@@ -141,13 +186,11 @@ class CacheOnlyCollector:
                 or (can_continue is not None and not await can_continue())
             ):
                 raise CollectionError(CollectionFailure.WATCH_CHANGED)
-            final_generation = await self.generation(guild_id, channel_id)
-            if final_generation != generation:
-                raise BackfillNotReady("Cache verification changed during selection")
             # A read can wait on SQLite while the retention boundary advances. Removing
             # expired rows respects policy; pending/unverified rows are never filtered away.
             final_floor = self.cutoff()
             selected_rows = tuple(row for row in selected_rows if row.created_at >= final_floor)
+            await self.validate_selection(guild_id, channel_id, generation, selected_rows)
             searched_since = min(request.accepted_at, max(searched_since, final_floor))
             if request.kind is RequestKind.COUNT:
                 assert request.count is not None

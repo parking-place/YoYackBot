@@ -19,6 +19,14 @@ from yoyackbot.watch_store import SQLiteWatchStore
 NOW = datetime(2026, 10, 2, 12, tzinfo=UTC)
 
 
+def assert_single_edit(messages):
+    assert messages.recheck(1, 10) == []
+    with sqlite3.connect(messages.path) as connection:
+        assert connection.execute(
+            "SELECT guild_id, channel_id, message_id FROM pending_edits"
+        ).fetchall() == [(1, 10, 100)]
+
+
 def test_failed_gap_reservation_blocks_cache_until_worker_retry(caplog) -> None:
     async def scenario() -> None:
         clock = [NOW]
@@ -111,7 +119,7 @@ def test_unknown_raw_timestamp_does_not_invent_a_new_edit(tmp_path, stamp) -> No
             row, = messages.recent(1, 10, created, NOW)
             assert row.content == "confirmed"
             assert row.edited_at == created + timedelta(minutes=1)
-            assert messages.recheck(1, 10)
+            assert_single_edit(messages)
         finally:
             await client.close()
 
@@ -184,7 +192,7 @@ def test_cached_edit_without_timestamp_preserves_confirmed_body_and_rechecks(tmp
             await client.on_message_edit(SimpleNamespace(content="confirmed"), after)
             row, = messages.recent(1, 10, created, NOW)
             assert row.content == "confirmed"
-            assert messages.recheck(1, 10)
+            assert_single_edit(messages)
         finally:
             await client.close()
 

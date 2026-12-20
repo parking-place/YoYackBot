@@ -158,7 +158,7 @@ def test_cached_history_and_raw_edit_orders_share_the_monotonic_revision_policy(
 
 
 @pytest.mark.parametrize("legacy", [False, True])
-def test_unknown_timestamp_keeps_content_and_invalidates_active_generation(tmp_path, legacy):
+def test_unknown_timestamp_keeps_content_and_preserves_active_generation(tmp_path, legacy):
     store = setup_store(tmp_path)
     store.upsert(message(), cached_at=NOW)
     with sqlite3.connect(store.path) as connection:
@@ -170,16 +170,12 @@ def test_unknown_timestamp_keeps_content_and_invalidates_active_generation(tmp_p
         assert not store.update_content(1, 99, 100, "확인되지 않은 본문", edited_at=None, cached_at=NOW)
     assert rows(store)[0][1:3] == ("기존 본문", None)
     assert rows(store)[0][3] > old_observed
-    assert store.recheck(1, 99) == [CoverageInterval(99, NOW - timedelta(days=30), NOW)]
+    assert store.recheck(1, 99) == []
     with sqlite3.connect(store.path) as connection:
-        generation, phase, first_watch = connection.execute(
-            "SELECT started_us, phase, first_watch FROM backfill_state"
-        ).fetchone()
-        assert phase == "history"
-        if before is not None:
-            assert generation > before[0]
-        if legacy:
-            assert first_watch == 0
+        assert connection.execute("SELECT started_us FROM backfill_state").fetchone() == before
+        assert connection.execute(
+            "SELECT guild_id, channel_id, message_id FROM pending_edits"
+        ).fetchall() == [(1, 99, 100)]
 
 
 def test_unknown_timestamp_does_not_schedule_unknown_or_unwatched_message(tmp_path):
@@ -189,6 +185,8 @@ def test_unknown_timestamp_does_not_schedule_unknown_or_unwatched_message(tmp_pa
     assert not store.update_content(1, 98, 101, "주시하지 않는 본문", edited_at=None, cached_at=NOW)
     assert not store.update_content(1, 98, 101, "주시하지 않는 수정", edited_at=NOW, cached_at=NOW)
     assert store.recheck(1, 99) == store.recheck(1, 98) == []
+    with sqlite3.connect(store.path) as connection:
+        assert not connection.execute("SELECT 1 FROM pending_edits").fetchall()
     assert rows(store)[0][1:3] == ("기존 본문", None)
 
 
@@ -202,14 +200,16 @@ def test_edit_timestamp_before_message_creation_cannot_replace_original_content(
     assert rows(store)[0][1:3] == ("기존 본문", None)
 
 
-def test_cached_edit_without_timestamp_keeps_content_and_requests_recheck(tmp_path):
+def test_cached_edit_without_timestamp_keeps_content_and_requests_single_check(tmp_path):
     store = setup_store(tmp_path)
     store.upsert(message(), cached_at=NOW)
     assert not store.upsert_if_watched(
         message(content="시각 없는 cached 수정"), expected_version=1, cached_at=NOW,
     )
     assert rows(store)[0][1] == "기존 본문"
-    assert store.recheck(1, 99)
+    assert store.recheck(1, 99) == []
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute("SELECT message_id FROM pending_edits").fetchall() == [(100,)]
 
 
 def test_unknown_recheck_failure_rolls_back_observation_and_pending_changes(tmp_path):
@@ -218,13 +218,14 @@ def test_unknown_recheck_failure_rolls_back_observation_and_pending_changes(tmp_
     original = rows(store)
     with sqlite3.connect(store.path) as connection:
         connection.execute(
-            "CREATE TRIGGER fail_recheck BEFORE UPDATE ON backfill_state "
-            "BEGIN SELECT RAISE(ABORT, 'synthetic reset failure'); END"
+            "CREATE TRIGGER fail_recheck BEFORE INSERT ON pending_edits "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic queue failure'); END"
         )
     with pytest.raises(MessageStoreError, match="Message edit failed"):
         store.update_content(1, 99, 100, "모호한 본문", edited_at=None, cached_at=NOW)
     assert rows(store) == original
     assert store.recheck(1, 99) == []
+    assert not store.drain_edit_counts()
 
 
 def test_legacy_recheck_mark_also_invalidates_an_active_generation(tmp_path):

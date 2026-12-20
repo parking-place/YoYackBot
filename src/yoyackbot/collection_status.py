@@ -88,13 +88,24 @@ def _after(then: datetime, now: datetime) -> str:
     return f"{seconds // 3600}시간 뒤이오."
 
 
+def _stage_text(stage: CollectionStage, progress: CollectionProgress | None) -> str:
+    if progress is not None:
+        if stage is CollectionStage.RECHECK and progress.recheck_reason in (
+            "unknown_edit_timestamp", "edit_fallback",
+        ):
+            return "✏️ 메시지 수정 여부를 확인하려고 저장 기간 전체를 대조하는 중이오."
+        if stage is CollectionStage.READY and progress.pending_edits:
+            return "✅ 수정 확인 중인 메시지가 없는 범위는 요약할 수 있소."
+    return STAGE_TEXT[stage]
+
+
 def collection_lines(
     progress: CollectionProgress | None, *, now: datetime, cache_available: bool,
     worker: str | None,
 ) -> list[str]:
     """The current channel's section of the status reply."""
     stage = collection_stage(progress, now=now, cache_available=cache_available)
-    lines = ["📍 이 채널 수집: " + STAGE_TEXT[stage]]
+    lines = ["📍 이 채널 수집: " + _stage_text(stage, progress)]
     if stage is CollectionStage.BLOCKED:
         assert progress is not None and progress.state is not None
         lines.append(BLOCK_REASON.get(progress.state.blocked_reason or "", "❔ 이유: " + UNKNOWN))
@@ -111,6 +122,8 @@ def collection_lines(
                 else _ago(progress.last_progress, now)
             ))
         lines.append(f"💬 이 채널에 저장된 대화: {progress.stored_messages:,}건이오.")
+        if progress.pending_edits:
+            lines.append(f"✏️ 수정 여부를 확인 중인 메시지가 {progress.pending_edits:,}건이오.")
         state = progress.state
         if (
             state is not None and stage not in (CollectionStage.BLOCKED, CollectionStage.READY)
@@ -128,7 +141,7 @@ def not_ready_detail(
 ) -> str:
     """One or two short lines appended to the not-ready notice."""
     stage = collection_stage(progress, now=now, cache_available=cache_available)
-    lines = [STAGE_TEXT[stage]]
+    lines = [_stage_text(stage, progress)]
     if stage is CollectionStage.BLOCKED and progress is not None and progress.state is not None:
         lines.append(BLOCK_REASON.get(progress.state.blocked_reason or "", "❔ 이유: " + UNKNOWN))
     elif progress is not None:

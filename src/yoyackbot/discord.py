@@ -52,6 +52,7 @@ from yoyackbot.diet_schedule import DietScheduler
 from yoyackbot.diet_week import FAILED as WEEK_FAILED
 from yoyackbot.diet_week import advise_week
 from yoyackbot.domain import MessageRecord, RangeRequest, SummaryMode, SummaryRequest
+from yoyackbot.edit_worker import EditWorker
 from yoyackbot.execute_command import install_execute_command
 from yoyackbot.execution import SQLiteExecutionStore
 from yoyackbot.execution_config import install_execution_settings
@@ -225,6 +226,13 @@ class YoYackClient(discord.Client):
         self.collection_restarts = 0
         self._collection_tick = time.monotonic()
         self._backfill_task: asyncio.Task[None] | None = None
+        self.edit_worker = (
+            EditWorker(
+                self.message_store, self.ready_event,
+                lambda guild, channel: self._audit_channel(guild, channel),
+            ) if self.message_store is not None and self.backfill_store is not None else None
+        )
+        self._edit_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
         self._disconnected_at: datetime | None = None
@@ -294,6 +302,8 @@ class YoYackClient(discord.Client):
             self._cache_recheck_pending = True
             await self._schedule_backfill_gap(self.clock())
             self._backfill_task = asyncio.create_task(self._supervise_backfill())
+        if self.edit_worker is not None:
+            self._edit_task = asyncio.create_task(self.edit_worker.run())
         if self.dev_guild_id is not None:
             await self._sync_guild_commands(discord.Object(id=self.dev_guild_id))
         else:
@@ -415,6 +425,10 @@ class YoYackClient(discord.Client):
             self._backfill_task = None
         if self.resume_audit is not None:
             await self.resume_audit.close()
+        if self._edit_task is not None:
+            self._edit_task.cancel()
+            await asyncio.gather(self._edit_task, return_exceptions=True)
+            self._edit_task = None
         if self._heartbeat_task is not None:
             self._heartbeat_task.cancel()
             await asyncio.gather(self._heartbeat_task, return_exceptions=True)
@@ -1075,6 +1089,13 @@ class YoYackClient(discord.Client):
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         if self.message_store is None or payload.guild_id is None:
             return
+        author = payload.data.get("author")
+        if payload.data.get("webhook_id") is not None or (
+            isinstance(author, dict) and author.get("bot") is True
+        ):
+            if self.edit_worker is not None:
+                self.edit_worker.counts["ignored_app_update"] += 1
+            return
         content = payload.data.get("content")
         if not isinstance(content, str):
             return
@@ -1085,6 +1106,8 @@ class YoYackClient(discord.Client):
             edited_at = None
         if edited_at is not None and edited_at.tzinfo is None:
             edited_at = None
+        if edited_at is None and self.edit_worker is not None:
+            self.edit_worker.counts["missing_timestamp"] += 1
         async with self._cache_mutation("message_edit_sync_failed"):
             await asyncio.to_thread(
                 self.message_store.update_content,
@@ -1119,7 +1142,10 @@ class YoYackClient(discord.Client):
             )
 
     async def on_message(self, message: discord.Message) -> None:
-        if classify_message(message) is not MessageClass.HUMAN_TEXT:
+        kind = classify_message(message)
+        if kind is not MessageClass.HUMAN_TEXT:
+            if self.edit_worker is not None and kind in (MessageClass.BOT, MessageClass.WEBHOOK):
+                self.edit_worker.counts[kind.value] += 1
             return
         self.accepted_events += 1
         if message.content:

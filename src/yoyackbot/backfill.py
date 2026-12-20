@@ -6,9 +6,9 @@ import asyncio
 import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from itertools import pairwise
+from itertools import batched, pairwise
 from pathlib import Path
 
 import discord
@@ -17,7 +17,8 @@ from aiohttp import ClientError
 from yoyackbot.backfill_state import advance_progress, reset_recheck, resume_recheck
 from yoyackbot.domain import MessageRecord
 from yoyackbot.history import DiscordHistorySource, HistoryPageSource
-from yoyackbot.message_store import SQLiteMessageStore, _microseconds
+from yoyackbot.message_store import _SELECT_WITH_REPLY, SQLiteMessageStore, _microseconds
+from yoyackbot.message_store import _record as _cached_record
 from yoyackbot.notices import localize
 from yoyackbot.parser import RouteKind, route_trigger
 from yoyackbot.reply_refs import reply_target
@@ -159,6 +160,8 @@ class CollectionProgress:
     pages: int | None
     last_progress: datetime | None
     stored_messages: int
+    pending_edits: int = 0
+    recheck_reason: str | None = None
 
 
 def summary_ready(state: BackfillState | None) -> bool:
@@ -166,6 +169,47 @@ def summary_ready(state: BackfillState | None) -> bool:
     return state is not None and state.ready and state.blocked_reason is None and not (
         state.first_watch and state.ready_notice_id is None
     )
+
+
+def _check_selection(
+    connection: sqlite3.Connection, guild_id: int, channel_id: int,
+    selected: Sequence[MessageRecord],
+) -> None:
+    """Check only selected IDs, including changes resolved between two model polls."""
+    for batch in batched(selected, 500):
+        expected = {message.message_id: message for message in batch}
+        # The INTEGER PRIMARY KEY still works with NOT INDEXED. Avoid a channel-wide
+        # time-index scan for each batch and leave bodies in SQLite on the common path.
+        observed = connection.execute(
+            "SELECT m.message_id, m.cached_at_us, p.message_id FROM messages m NOT INDEXED "
+            "LEFT JOIN pending_edits p ON p.guild_id=m.guild_id AND p.channel_id=m.channel_id "
+            "AND p.message_id=m.message_id WHERE m.guild_id=? AND m.channel_id=? "
+            f"AND m.message_id IN ({','.join('?' for _ in expected)})",
+            (guild_id, channel_id, *expected),
+        ).fetchall()
+        if len(observed) != len(expected):
+            raise BackfillError("A selected message disappeared", kind="selection_changed")
+        changed = []
+        for message_id, cached_us, pending in observed:
+            if pending is not None:
+                raise BackfillError("A selected edit is pending", kind="edit_pending")
+            cached_at = expected[message_id].cached_at
+            if cached_at is None or _us(cached_at) != cached_us:
+                changed.append(message_id)
+        if not changed:
+            continue
+        # Re-observing an identical message advances the cache clock. Only changes
+        # to the model input invalidate the selection, not a timestamp refresh.
+        for row in connection.execute(
+            _SELECT_WITH_REPLY + "WHERE m.guild_id=? AND m.channel_id=? "
+            f"AND m.message_id IN ({','.join('?' for _ in changed)})",
+            (guild_id, channel_id, *changed),
+        ):
+            current = _cached_record(row)
+            if current != replace(
+                expected[current.message_id], cached_at=current.cached_at, edited_at=current.edited_at,
+            ):
+                raise BackfillError("A selected message changed", kind="selection_changed")
 
 
 class SQLiteBackfillStore:
@@ -257,8 +301,9 @@ class SQLiteBackfillStore:
 
     def readiness_snapshot(
         self, guild_id: int, channel_id: int, *, cutoff: datetime,
+        selected: Sequence[MessageRecord] = (),
     ) -> tuple[BackfillState | None, int, bool]:
-        """Read state, generation and relevant recheck markers from one SQLite snapshot."""
+        """Check readiness, generation and any selected messages in one SQLite snapshot."""
         try:
             with self.watches._connection() as connection, connection:
                 connection.execute("BEGIN")
@@ -268,8 +313,12 @@ class SQLiteBackfillStore:
                 state = self._state(row) if row is not None else None
                 pending = connection.execute(
                     "SELECT 1 FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
-                    "AND end_us>? LIMIT 1", (guild_id, channel_id, _us(cutoff)),
+                    "AND end_us>? UNION ALL SELECT 1 FROM pending_edits WHERE guild_id=? "
+                    "AND channel_id=? AND message_id=0 LIMIT 1",
+                    (guild_id, channel_id, _us(cutoff), guild_id, channel_id),
                 ).fetchone() is not None
+                if selected and not pending and summary_ready(state):
+                    _check_selection(connection, guild_id, channel_id, selected)
                 return state, state.started_us if state is not None else 0, pending
         except sqlite3.Error as exc:
             raise BackfillError("Unable to read collection readiness") from exc
@@ -285,10 +334,14 @@ class SQLiteBackfillStore:
                     self._select() + "WHERE guild_id=? AND channel_id=?", (guild_id, channel_id),
                 ).fetchone()
                 state = self._state(row) if row is not None else None
-                pending = connection.execute(
-                    "SELECT 1 FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
+                recheck = connection.execute(
+                    "SELECT reason FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
                     "AND end_us>? LIMIT 1", (guild_id, channel_id, _us(cutoff)),
-                ).fetchone() is not None
+                ).fetchone()
+                edits, fallback = connection.execute(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE message_id=0) FROM pending_edits "
+                    "WHERE guild_id=? AND channel_id=?", (guild_id, channel_id),
+                ).fetchone()
                 progress = connection.execute(
                     "SELECT token, run_started_us, pages, last_cursor, last_progress_us "
                     "FROM backfill_progress WHERE guild_id=? AND channel_id=?",
@@ -306,7 +359,9 @@ class SQLiteBackfillStore:
             if progress[:2] == (state.token, state.started_us) and progress[3] == cursor:
                 pages = progress[2]
                 last = _at(progress[4]) if pages is not None and progress[4] is not None else None
-        return CollectionProgress(state, pending, pages, last, stored)
+        reason = recheck[0] if recheck is not None else "edit_fallback" if fallback else None
+        return CollectionProgress(state, reason is not None, pages, last, stored,
+                                  pending_edits=edits - fallback, recheck_reason=reason)
 
     def defer(self, state: BackfillState, *, until: datetime) -> None:
         try:

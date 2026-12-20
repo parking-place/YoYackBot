@@ -205,6 +205,47 @@ class SQLiteWatchStore:
                         "AND b.channel_id=backfill_progress.channel_id "
                         "AND b.token=backfill_progress.token)"
                     )
+                    # 1.4.4e: verification work only, never an unconfirmed message body.
+                    # ID zero reserves a single full pass after an active collection.
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS pending_edits ("
+                        "guild_id INTEGER NOT NULL, channel_id INTEGER NOT NULL, "
+                        "message_id INTEGER NOT NULL CHECK(message_id>=0), "
+                        "due_us INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, "
+                        "observed_us INTEGER NOT NULL, PRIMARY KEY(guild_id, channel_id, message_id))"
+                    )
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS pending_edits_due ON pending_edits(due_us)"
+                    )
+                    connection.execute(
+                        "CREATE TRIGGER IF NOT EXISTS pending_edits_cleanup "
+                        "AFTER DELETE ON messages BEGIN "
+                        "DELETE FROM pending_edits WHERE guild_id=OLD.guild_id "
+                        "AND channel_id=OLD.channel_id AND message_id=OLD.message_id; END"
+                    )
+                    connection.execute(
+                        "CREATE TRIGGER IF NOT EXISTS pending_edits_confirmed "
+                        "AFTER UPDATE OF edited_at_us ON messages "
+                        "WHEN NEW.edited_at_us IS NOT NULL AND (OLD.edited_at_us IS NULL "
+                        "OR NEW.edited_at_us>OLD.edited_at_us) BEGIN "
+                        "DELETE FROM pending_edits WHERE guild_id=NEW.guild_id "
+                        "AND channel_id=NEW.channel_id AND message_id=NEW.message_id; END"
+                    )
+                    connection.execute(
+                        "CREATE TRIGGER IF NOT EXISTS pending_edits_unwatch "
+                        "AFTER DELETE ON backfill_state BEGIN "
+                        "DELETE FROM pending_edits WHERE guild_id=OLD.guild_id "
+                        "AND channel_id=OLD.channel_id; END"
+                    )
+                    # A fresh full scan on startup also satisfies an outstanding reservation.
+                    # Resuming an existing History cursor does not assign phase.
+                    connection.execute(
+                        "CREATE TRIGGER IF NOT EXISTS pending_edits_full_scan "
+                        "AFTER UPDATE OF phase ON backfill_state WHEN NEW.phase='history' "
+                        "AND NEW.started_us>OLD.started_us BEGIN "
+                        "DELETE FROM pending_edits WHERE guild_id=NEW.guild_id "
+                        "AND channel_id=NEW.channel_id AND message_id=0; END"
+                    )
                     # 1.2.0 F10: reply links (IDs only). The trigger also runs for older
                     # releases' deletes, so a removed message never leaves a link behind.
                     connection.execute(

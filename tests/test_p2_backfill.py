@@ -11,6 +11,7 @@ import pytest
 
 from yoyackbot.backfill import BackfillError, InitialBackfill, SQLiteBackfillStore
 from yoyackbot.domain import MessageRecord
+from yoyackbot.edit_store import next_edit, resolve_edit
 from yoyackbot.message_store import SQLiteMessageStore
 from yoyackbot.watch_store import SQLiteWatchStore
 
@@ -174,7 +175,7 @@ def test_same_tick_reset_invalidates_inflight_page_even_with_same_cursor(tmp_pat
     assert store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
 
 
-def test_unknown_raw_edit_invalidates_page_and_worker_consumes_pending(tmp_path) -> None:
+def test_unknown_raw_edit_protects_only_its_row_while_history_advances(tmp_path) -> None:
     now, _path, store, messages, channel = setup(tmp_path)
     item = message(now[0] - timedelta(hours=1), 1)
     messages.upsert(record(item), cached_at=now[0])
@@ -188,13 +189,22 @@ def test_unknown_raw_edit_invalidates_page_and_worker_consumes_pending(tmp_path)
             return page
 
     original = store.get(1, 99)
-    assert not asyncio.run(InitialBackfill(store, AmbiguousEdit([item])).step(channel, original))
+    other = message(now[0] - timedelta(hours=2), 2)
+    assert asyncio.run(InitialBackfill(store, AmbiguousEdit([other])).step(channel, original))
     pending = store.pending(now[0])
-    assert len(pending) == 1 and pending[0].started_us > original.started_us
-    item.content, item.edited_at = "History에서 확인한 본문", now[0]
-    asyncio.run(finish(InitialBackfill(store, Pages([item])), store, channel))
+    assert len(pending) == 1 and pending[0].started_us == original.started_us
+    assert pending[0].phase == "overlap"
+    assert [row.message_id for row in messages.recent(
+        1, 99, now[0] - timedelta(days=1), now[0],
+    )] == [other.id, item.id]
+    now[0] += timedelta(seconds=2)
+    item.content, item.edited_at = "단건 조회에서 확인한 본문", now[0]
+    check = next_edit(messages)
+    assert check is not None and check.message_id == item.id
+    assert resolve_edit(messages, check, record(item)) == "updated"
+    asyncio.run(finish(InitialBackfill(store, Pages([other, item])), store, channel))
     assert not store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
-    assert messages.recent(1, 99, now[0] - timedelta(days=1), now[0])[0].content == item.content
+    assert messages.recent(1, 99, now[0] - timedelta(days=1), now[0])[-1].content == item.content
 
 
 def test_second_disconnect_during_overlap_keeps_both_arrivals(tmp_path) -> None:
