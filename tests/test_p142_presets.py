@@ -3,18 +3,22 @@
 import asyncio
 import logging
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
 
 import pytest
 from test_p130_tone import choose, interaction, item, rejected, setup
 from test_p140_tone_notices import NoticeEngine, table_for, toned_client
 
+from yoyackbot.domain import RangeRequest, RequestKind, SummaryMode, SummaryResult
 from yoyackbot.manager_roles import MemoryManagerRoleStore
 from yoyackbot.notices import BOOK, CATALOG, localize, problem, unmatched
 from yoyackbot.output_quality import HATE_TERMS
-from yoyackbot.summary_prompt import TONE_DEFAULT, TONE_LIMIT
+from yoyackbot.summary_format import format_summary
+from yoyackbot.summary_prompt import TONE_DEFAULT, TONE_LIMIT, prompt_for, rating_candidates_prompt
 from yoyackbot.tone import clean_tone
 from yoyackbot.tone_config import (
     DENIED,
@@ -57,7 +61,7 @@ def test_every_preset_covers_the_catalog_and_passes(preset) -> None:
 def test_choices_and_screen_labels() -> None:
     assert [p.name for p in PRESETS] == ["사극 양반체", "해적 선장", "뉴스 앵커", "MZ 반말", "츤데레",
                                          "군대 행정병", "중2병 흑염룡", "스포츠 중계", "AI 비서",
-                                         "까칠한 아가씨"]                          # 1.4.2a: six more
+                                         "까칠한 아가씨", "해병"]
     assert current_choice(None) == "default" and current_choice("직접 쓴 말투") == "custom"
     assert find_preset(None) is None and find_preset(PRESETS[0].tone + " ") is None
     shown = tone_message(BY_KEY["pirate"].tone)
@@ -66,6 +70,38 @@ def test_choices_and_screen_labels() -> None:
     for text in (shown, tone_message(None), tone_message("직접 쓴 말투"),
                  "💾✅ 말투를 해적 선장 프리셋으로 바꾸었소. 🎭"):
         assert [line for line in unmatched(text) if not line.startswith(">")] == [], text
+
+
+def test_marine_tone_has_its_own_voice_and_keeps_scope_and_guild_boundaries() -> None:
+    marine = BY_KEY["marine"]
+    assert "악! 해병님!" in marine.tone and "여쭤봐도" in marine.tone
+    assert marine.tone != BY_KEY["military"].tone
+    for mode in SummaryMode:
+        prompt = prompt_for(mode, tone=marine.tone)
+        assert f"«{marine.tone}»" in prompt
+    assert f"«{marine.tone}»" in rating_candidates_prompt(tone=marine.tone)
+    BOOK.set(1, preset_notices("marine"))
+    BOOK.set(2, preset_notices("military"))
+    start = "📝 최근 3시간 채팅을 길게 요약해보겠소. ✍️"
+    assert localize(1, start) == "📝 명 받들었습니다! 최근 3시간 채팅을 길게 요약하겠습니다! ✍️"
+    assert localize(2, start) != localize(1, start)
+    assert localize(3, start) == start
+
+
+@pytest.mark.parametrize("seconds", [0, 90])
+def test_marine_greeting_is_in_the_first_header_even_if_model_omits_it(seconds):
+    BOOK.set(1, preset_notices("marine"))
+    now = datetime(2026, 12, 20, 12, tzinfo=UTC)
+    request = RangeRequest(RequestKind.TIME, now, start=now - timedelta(hours=1))
+    result = SummaryResult("__가람__이 일정을 확인했습니다! " * 20, "synthetic", 1)
+    parts = format_summary(
+        request, [], result, ZoneInfo("Asia/Seoul"), limit=160,
+        posted_at=now + timedelta(seconds=seconds), guild_id=1,
+    )
+    assert len(parts) > 1
+    assert parts[0].startswith("🗓️ 악! 해병님! 오후 8시 00분부터 지금까지의 대화를 보고드립니다!")
+    assert ("오후 9시 00분 KST" in parts[0]) == (seconds >= 60)
+    assert "".join(parts).count("악! 해병님!") == 1
 
 
 def test_choosing_a_preset_saves_it_with_its_notices_and_no_model_call(tmp_path, monkeypatch, caplog) -> None:

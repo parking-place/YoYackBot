@@ -48,15 +48,15 @@ def test_the_first_four_presets_keep_their_notices() -> None:
 
 # T142a-P1-B ------------------------------------------------------------------------------
 
-def test_the_menu_lists_twelve_choices_in_order(tmp_path) -> None:
+def test_the_menu_keeps_the_original_order_and_custom_last(tmp_path) -> None:
     from test_p130_tone import setup
     _path, tones, roles = setup(tmp_path)
     view = ToneView(tones, roles, 1, 7, snapshot=tones.snapshot(1))
     values = [o.value for o in item(view, PresetSelect).options]
-    assert values == ["default", "saguk", "pirate", "anchor", "mz", *NEW, "custom"]
+    assert values == ["default", "saguk", "pirate", "anchor", "mz", *NEW, "marine", "custom"]
 
 
-@pytest.mark.parametrize("key", NEW)
+@pytest.mark.parametrize("key", (*NEW, "marine"))
 def test_choosing_a_new_preset_needs_no_model(tmp_path, monkeypatch, key) -> None:
     engine = NoticeEngine()
     client, tones = toned_client(tmp_path, monkeypatch, engine)

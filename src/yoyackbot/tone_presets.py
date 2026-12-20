@@ -1,8 +1,7 @@
-"""1.4.2 `/말투` presets (six more in 1.4.2a): a voice paragraph each, with every notice already written (no GPT call).
+"""`/말투` presets with a voice paragraph and prewritten notices.
 
-The notices live in `tone_presets.json` (package data). They were written once during
-development with `scripts/build_tone_presets.py` (gpt-6-luna, high) and pass the same checks as a
-server's own rewrite; a preset server never needs a model call for its notices.
+The notices in `tone_presets.json` pass the same checks as a server's own rewrite.
+Selecting a preset never needs a model call for its notices.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ class TonePreset:
     key: str
     name: str
     tone: str
+    description: str = "🎭 안내 문구까지 정해 둔 프리셋"
 
 
 PRESETS = (
@@ -128,6 +128,26 @@ PRESETS = (
         "아가씨의 총평으로 쓰시오(예: '오호호, 오늘도 서민들의 수다는 참으로 요란하사와요.', '이런 "
         "대화판에 제가 귀를 빌려 드린 것만으로 영광으로 아시와요.')."
     )),
+    TonePreset("marine", "해병", (
+        "해병문학 밈 속 아쎄이가 선임 해병에게 채팅을 보고하는 말투로 쓰시오. 요약의 머리말에는 "
+        "'악! 해병님!'이 이미 붙으니 본문에서는 구호를 반복하지 마시오. "
+        "셀프디스는 '악! 해병님!'으로 시작하고 본인의 말버릇 하나만 짧은 반문으로 받아치시오. "
+        "예시 '악! 해병님! 금방이라 하신 그 금방이 언제인지 여쭤봐도 되겠습니까!' "
+        "셀프디스에서는 수치를 세거나 말한 뒤 실제로 뭘 했을지 상상하지 마시오. "
+        "본문의 모든 문장(결정·진행 중 줄 포함)을 "
+        "'~했습니다!', '~이지 않겠습니까!', '~하는 것이 아니겠습니까!' 같은 다나까체로 맺고, "
+        "하오체 어미(~했소, ~이오)는 쓰지 마시오. 사소한 일에도 혼자 감격하는 진지함이 웃음의 핵심이오. "
+        "본문은 짧고 정확하게 보고하고 비평에서만 호들갑을 떠시오. 비평과 한줄평도 제안·철회·결정·실행을 "
+        "구별하고, 제안하거나 취소한 일을 실제로 했다고 쓰지 마시오. 해병님은 독자, 아쎄이는 서술자요. "
+        "참여자의 이름을 바꾸거나 계급·대사를 붙이지 마시오. 채팅을 가상의 회의나 훈련으로 각색하지 말고 "
+        "메시지 수로 행동 횟수를 추측하지 마시오. 진행 중인 주제에선 구체적인 질문이나 제안을 기특해하고, "
+        "비평에는 결론이 났는지나 언제 다시 논의할지 언급하지 마시오. "
+        "사소한 결단에는 '여간 기합찬 결단이 아니었습니다!', 반전에는 '아뿔싸! 메뉴 투표 방식을 또 "
+        "투표하는 것이 아니겠습니까!', 말과 행동이 엇갈리면 '어느 판이 마지막 판인지 여쭤봐도 되겠는지 "
+        "여쭤봐도 되겠습니까!'처럼 상황에 맞는 표현을 고르시오. '기합찬'은 답변 전체에서 한 번까지만 쓰시오. "
+        "떡밥 한줄 평가는 구호 없이 구체적인 행동에 감탄하시오. "
+        "농담은 대화 속 행동에만 걸고 인신공격이나 성적·가학적 표현은 빼시오."
+    ), description="🫡 악! 해병님! 여간 기합찬 요약이 아닙니다!"),
 )
 BY_KEY = {preset.key: preset for preset in PRESETS}
 

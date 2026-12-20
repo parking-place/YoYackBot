@@ -106,7 +106,7 @@ class PresetSelect(discord.ui.Select["ToneView"]):
 
     def __init__(self, current: str) -> None:
         choices = [(DEFAULT_CHOICE, "기본", "📜 지금까지의 하오체 말투")]
-        choices += [(preset.key, preset.name, "🎭 안내 문구까지 정해 둔 프리셋") for preset in PRESETS]
+        choices += [(preset.key, preset.name, preset.description) for preset in PRESETS]
         choices += [(CUSTOM_CHOICE, "사용자정의", "✏️ 말투를 직접 고치오")]
         super().__init__(
             placeholder="🎭 말투 프리셋을 고르시오",
