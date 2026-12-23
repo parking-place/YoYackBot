@@ -6,6 +6,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-summary.md) | 요약 모델·상태 표시·검증·운영 반영 | IN_PROGRESS |
+| [P1](01-summary.md) | 요약 모델·상태 표시·검증·운영 반영 | PUSH_PENDING |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
