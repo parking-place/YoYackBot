@@ -66,6 +66,12 @@ HIGH_EFFORT_CALLS = frozenset({"notices"})
 # whatever the configured effort.
 MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week"})
 SUMMARY_GENERATION_CALLS = frozenset({"summary", "summary_retry", "candidates", "candidates_retry"})
+# Only the body grows with the requested density. Each attempt gets its own CLI timeout.
+BODY_TIMEOUT_MULTIPLIER = {
+    SummaryMode.SHORT: 1,
+    SummaryMode.LONG: 2,
+    SummaryMode.DETAILED: 3,
+}
 # Fixed instructions, notes and quoted request/tone around the data block (well above today's).
 PROMPT_ALLOWANCE_BYTES = 65_536
 
@@ -188,7 +194,7 @@ class CodexSummaryEngine:
     ) -> SummaryResult:
         result, body_model = await self._summary_call("summary", root, data, prompt_for(
             mode, note=request_note, skip_rating=skip_rating, tone=tone,
-        ))
+        ), mode=mode)
         issue = summary_issue(result, source_bodies, keys)
         ongoing = "none"
         if issue in (
@@ -200,12 +206,12 @@ class CodexSummaryEngine:
                 speaker_retry=issue is OutputIssue.SPEAKER_KEY,
                 hate_retry=issue is OutputIssue.HATE_TERM,
                 message_key_retry=issue is OutputIssue.MESSAGE_KEY,
-            ))
+            ), mode=mode)
         elif issue is None and narrator_mocks_ongoing(split_rating(result)[0]):
             ongoing = "retried"
             retried, retry_model = await self._summary_call("summary_retry", root, data, prompt_for(
                 mode, note=request_note, skip_rating=skip_rating, ongoing_retry=True, tone=tone,
-            ))
+            ), mode=mode)
             if summary_issue(retried, source_bodies, keys) is None:
                 result, body_model = retried, retry_model
         body, rating = split_rating(result)
@@ -360,10 +366,16 @@ class CodexSummaryEngine:
             return answer
 
     async def _summary_call(
-        self, label: str, root: Path, data: bytes, prompt: str,
+        self, label: str, root: Path, data: bytes, prompt: str, *, mode: SummaryMode | None = None,
     ) -> tuple[str, str]:
+        # Rating calls omit mode. Never change the shared runner used by parallel requests.
+        runner = self.runner
+        if mode is not None and dataclasses.is_dataclass(runner):
+            runner = dataclasses.replace(
+                runner, timeout_seconds=runner.timeout_seconds * BODY_TIMEOUT_MULTIPLIER[mode],
+            )
         return await self._on_terra(
-            label, lambda: InputWorkspace.create(root, data, inline=True), with_data(prompt, data),
+            label, lambda: InputWorkspace.create(root, data, inline=True), with_data(prompt, data), runner,
         )
 
     async def _on_terra(
