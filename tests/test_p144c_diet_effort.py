@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from test_codex_runner import runner as sandbox_runner
 
-from yoyackbot.codex import DIET_MODEL, REQUIRED_MODEL, CodexFailure
+from yoyackbot.codex import REQUIRED_MODEL, TERRA_MODEL, CodexFailure
 from yoyackbot.codex_engine import MEDIUM_EFFORT_CALLS, CodexSummaryEngine
 from yoyackbot.codex_runner import _EFFORT, _MODEL, CodexRunError
 from yoyackbot.config import Settings
@@ -49,19 +49,19 @@ def test_the_diet_calls_run_at_medium_whatever_the_setting(tmp_path, configured)
         await built.diet_advice("지시", DATA)
 
     asyncio.run(scenario())
-    assert calls == [(DIET_MODEL, "medium"), (DIET_MODEL, "medium")]
+    assert calls == [(TERRA_MODEL, "medium"), (TERRA_MODEL, "medium")]
     assert MEDIUM_EFFORT_CALLS == {"diet", "diet_week"}
 
 
 @pytest.mark.parametrize("configured", ["low", "medium"])
 def test_the_luna_fallback_stays_at_medium(tmp_path, configured) -> None:
-    built, calls = engine(tmp_path, configured, failing=frozenset({DIET_MODEL}))
+    built, calls = engine(tmp_path, configured, failing=frozenset({TERRA_MODEL}))
     asyncio.run(built.diet_advice("지시", DATA))
-    assert calls == [(DIET_MODEL, "medium"), (REQUIRED_MODEL, "medium")]
+    assert calls == [(TERRA_MODEL, "medium"), (REQUIRED_MODEL, "medium")]
 
 
 @pytest.mark.parametrize(("configured", "expected"), [
-    ("low", {"summary": "low", "candidates": "low", "self_roast": "low", "judge": "low",
+    ("low", {"summary": "medium", "candidates": "medium", "self_roast": "low", "judge": "low",
              "idiom_select": "low", "notices": "high", "diet": "medium", "diet_week": "medium"}),
     ("medium", {"summary": "medium", "candidates": "medium", "self_roast": "medium", "judge": "low",
                 "idiom_select": "low", "notices": "high", "diet": "medium", "diet_week": "medium"}),
@@ -96,5 +96,5 @@ def test_the_command_carries_medium(tmp_path) -> None:
     built = CodexSummaryEngine(settings, Recording(isolated.contract))
     asyncio.run(built.diet_advice("지시", DATA))
     args = seen[0]
-    assert args[args.index("--model") + 1] == DIET_MODEL
+    assert args[args.index("--model") + 1] == TERRA_MODEL
     assert "model_reasoning_effort=medium" in args and "model_reasoning_effort=low" not in args

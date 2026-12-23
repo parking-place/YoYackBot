@@ -132,7 +132,7 @@ def install_speed_command(
 ) -> None:
     group = command_group("속도", "요약봇 응답 속도 관리")
 
-    @group.command(name="설정", description="이 서버에서 luna 빠른 모드를 켜고 끄오")
+    @group.command(name="설정", description="이 서버에서 빠른 모드를 켜고 끄오")
     @gated(roles)
     async def configure(interaction: discord.Interaction) -> None:
         guild = interaction.guild

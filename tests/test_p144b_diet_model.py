@@ -1,4 +1,4 @@
-"""1.4.4b-P1: the diet review and the weekly advice on GPT-6.1 Terra, the rest on Luna (T144b-P1-A)."""
+"""1.4.4b-P1: the diet review and the weekly advice on GPT-6.1 Terra, notices and self-roasts on Luna (T144b-P1-A)."""
 
 import asyncio
 import logging
@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 from test_codex_runner import runner as sandbox_runner
 
-from yoyackbot.codex import DIET_MODEL, REQUIRED_MODEL, CodexFailure
+from yoyackbot.codex import REQUIRED_MODEL, TERRA_MODEL, CodexFailure
 from yoyackbot.codex_engine import CodexSummaryEngine
 from yoyackbot.codex_runner import _MODEL, CodexRunError, call_model
 from yoyackbot.config import Settings
@@ -32,7 +32,7 @@ def test_the_command_takes_the_call_model(tmp_path) -> None:
                 return isolated.command(workspace)
 
     assert model_of(asyncio.run(command(None))) == REQUIRED_MODEL
-    assert model_of(asyncio.run(command(DIET_MODEL))) == "gpt-6.1-terra"
+    assert model_of(asyncio.run(command(TERRA_MODEL))) == "gpt-6.1-terra"
     assert model_of(asyncio.run(command("gpt-6.1-sol"))) == REQUIRED_MODEL   # not allowed: ignored
     assert _MODEL.get() is None                                                 # nothing leaks out
 
@@ -62,7 +62,7 @@ def engine(tmp_path, **runner):
     return CodexSummaryEngine(settings, fake), fake.calls
 
 
-def test_only_the_diet_calls_run_on_terra(tmp_path) -> None:
+def test_diet_calls_run_on_terra_without_affecting_notices_or_self_roasts(tmp_path) -> None:
     built, calls = engine(tmp_path)
 
     async def scenario():
@@ -73,17 +73,17 @@ def test_only_the_diet_calls_run_on_terra(tmp_path) -> None:
         await built.self_roast([], "지시")
 
     asyncio.run(scenario())
-    assert [model for model, _images, _timeout in calls] == [DIET_MODEL, DIET_MODEL] + [REQUIRED_MODEL] * 3
+    assert [model for model, _images, _timeout in calls] == [TERRA_MODEL, TERRA_MODEL] + [REQUIRED_MODEL] * 3
     assert calls[0][1:] == ([b"photo"], 300) and calls[1][1:] == ([], 120)
 
 
 @pytest.mark.parametrize("call", ["review", "advice"])
 def test_a_model_error_falls_back_to_luna_once(tmp_path, caplog, call) -> None:
-    built, calls = engine(tmp_path, failing=frozenset({DIET_MODEL}))
+    built, calls = engine(tmp_path, failing=frozenset({TERRA_MODEL}))
     work = (built.diet_review("지시", DATA, [(b"photo", ".jpg")]) if call == "review"
             else built.diet_advice("지시", DATA))
     assert asyncio.run(work) == f"answer from {REQUIRED_MODEL}"
-    assert [model for model, _images, _timeout in calls] == [DIET_MODEL, REQUIRED_MODEL]
+    assert [model for model, _images, _timeout in calls] == [TERRA_MODEL, REQUIRED_MODEL]
     if call == "review":                                       # the photos are attached again
         assert calls[0][1] == calls[1][1] == [b"photo"] and calls[1][2] == 300
     assert f"codex_model_fallback call={'diet' if call == 'review' else 'diet_week'}" in caplog.text
@@ -92,18 +92,18 @@ def test_a_model_error_falls_back_to_luna_once(tmp_path, caplog, call) -> None:
 @pytest.mark.parametrize("kind", [CodexFailure.LIMIT, CodexFailure.USAGE_LIMIT, CodexFailure.TIMEOUT,
                                   CodexFailure.OUTPUT_INVALID])
 def test_other_failures_do_not_fall_back(tmp_path, caplog, kind) -> None:
-    built, calls = engine(tmp_path, failing=frozenset({DIET_MODEL}), kind=kind)
+    built, calls = engine(tmp_path, failing=frozenset({TERRA_MODEL}), kind=kind)
     with pytest.raises(CodexRunError) as raised:
         asyncio.run(built.diet_advice("지시", DATA))
-    assert raised.value.kind is kind and [c[0] for c in calls] == [DIET_MODEL]
+    assert raised.value.kind is kind and [c[0] for c in calls] == [TERRA_MODEL]
     assert "codex_model_fallback" not in caplog.text
 
 
 def test_luna_failing_too_reaches_the_caller(tmp_path) -> None:
-    built, calls = engine(tmp_path, failing=frozenset({DIET_MODEL, REQUIRED_MODEL}))
+    built, calls = engine(tmp_path, failing=frozenset({REQUIRED_MODEL, TERRA_MODEL}))
     with pytest.raises(CodexRunError):
         asyncio.run(built.diet_review("지시", DATA, []))
-    assert [c[0] for c in calls] == [DIET_MODEL, REQUIRED_MODEL]
+    assert [c[0] for c in calls] == [TERRA_MODEL, REQUIRED_MODEL]
 
 
 def test_the_review_keeps_judging_with_the_fallback(tmp_path, caplog) -> None:
@@ -113,7 +113,7 @@ def test_the_review_keeps_judging_with_the_fallback(tmp_path, caplog) -> None:
     from yoyackbot.diet_judge import judge_day
 
     caplog.set_level(logging.INFO)
-    built, calls = engine(tmp_path, failing=frozenset({DIET_MODEL}))
+    built, calls = engine(tmp_path, failing=frozenset({TERRA_MODEL}))
 
     async def ask(prompt, diet):
         await built.diet_review(prompt, diet.data, diet.photos)
@@ -122,5 +122,5 @@ def test_the_review_keeps_judging_with_the_fallback(tmp_path, caplog) -> None:
     channel = SimpleNamespace(send=AsyncMock())
     outcome = asyncio.run(judge_day(1, channel, [], [post(501, "샐러드"), post(502, "라면", minutes=1)],
                                     tone=None, ask=ask))
-    assert outcome == "posted" and [c[0] for c in calls] == [DIET_MODEL, REQUIRED_MODEL]
+    assert outcome == "posted" and [c[0] for c in calls] == [TERRA_MODEL, REQUIRED_MODEL]
     assert "샐러드" not in caplog.text

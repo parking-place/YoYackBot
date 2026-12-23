@@ -52,7 +52,7 @@ def test_engine_excludes_trigger_and_returns_selected_count(tmp_path: Path) -> N
     ))
     assert result.text == "시험 대화를 정리하였소.\n\n**요약창섭의 떡밥 한줄 평가** : 호들갑이 장관이오."
     assert result.rating == "fallback_summary"
-    assert result.model == "gpt-6-luna" and result.request_message_count == 1
+    assert result.model == "gpt-6.1-terra" and result.request_message_count == 1
     assert len(seen["rows"]) == 2
     assert seen["rows"][1]["body"] == "합성 대화"
     # 1.3.3 (D11): conversation text appears only inside the trailing data block.

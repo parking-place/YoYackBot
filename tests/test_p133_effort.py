@@ -70,9 +70,9 @@ def test_summary_path_efforts_with_medium_configured(tmp_path) -> None:
     assert [c.effort for c in line.calls] == runner.efforts
 
 
-def test_a_low_setting_keeps_every_call_low(tmp_path) -> None:
+def test_a_low_setting_keeps_summary_generation_at_medium(tmp_path) -> None:
     runner, _line = five_call_summary(tmp_path, "low")
-    assert runner.efforts == ["low"] * 5
+    assert runner.efforts == ["medium", "medium", "medium", "low", "medium"]
 
 
 @pytest.mark.parametrize(("effort", "expected"), [("medium", ["medium", "medium", "low"]), ("low", ["low"] * 3)])
