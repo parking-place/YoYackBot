@@ -182,7 +182,9 @@ def test_status_shows_the_primary_summary_model_even_with_a_low_base(tmp_path, m
 
     monkeypatch.setattr(CodexContract, "version_matches", lambda self: True)
     monkeypatch.setattr(CodexContract, "authentication_ready", lambda self, directory: True)
-    assert model_label(settings(tmp_path / "db")) == READY_MODEL
+    config = settings(tmp_path / "db", YOYACK_CODEX_EXECUTABLE=str(tmp_path / "codex"),
+                      YOYACK_CODEX_REASONING_EFFORT="low")
+    assert model_label(config) == READY_MODEL
 
 
 def test_configured_model_other_than_the_contract_is_unknown(tmp_path: Path) -> None:
