@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from yoyackbot.codex import CodexContract, CodexContractError
+from yoyackbot.codex import SUMMARY_EFFORT, TERRA_MODEL, CodexContract, CodexContractError
 from yoyackbot.config import Settings
 
 UNKNOWN = "확인할 수 없소."
@@ -75,7 +75,7 @@ def read_guild_counts(
 
 
 def model_label(settings: Settings) -> str | None:
-    """Show the configured model only when the pinned CLI and its private auth are ready."""
+    """Show the primary summary model after checking CLI and auth readiness."""
     try:
         contract = CodexContract.from_settings(settings)
     except CodexContractError:
@@ -84,7 +84,7 @@ def model_label(settings: Settings) -> str | None:
         settings.codex_auth_directory
     ):
         return None
-    return f"{contract.model} / {contract.reasoning_effort}"
+    return f"{TERRA_MODEL} / {SUMMARY_EFFORT}"
 
 
 def collect_status(

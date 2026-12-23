@@ -28,7 +28,7 @@ from yoyackbot.watch_gate import UNWATCHED_NOTICE
 from yoyackbot.watch_store import SQLiteWatchStore
 
 NOW = datetime(2026, 9, 29, 12, 0, tzinfo=UTC)
-READY_MODEL = "gpt-6-luna / low"
+READY_MODEL = "gpt-6.1-terra / medium"
 
 
 def settings(path: Path, **extra: str) -> Settings:
@@ -77,7 +77,7 @@ def test_current_guild_values_only(tmp_path: Path) -> None:
         "📡 주시 채널: 2곳이오.",
         "💬 캐시된 대화: 3건이오.",
         f"💾 DB 크기: {size / 1_000_000:.1f} MB이오.",
-        "🤖 Codex: gpt-6-luna / low",
+        "🤖 Codex: gpt-6.1-terra / medium",
         "🕒 마지막 요약: 23분 전이오.",
     ])
     other = report_for(path, 2)
@@ -175,6 +175,16 @@ def test_status_read_does_not_write(tmp_path: Path) -> None:
     report_for(path)
     assert path.read_bytes() == before
     assert not (tmp_path / "messages.db-wal").exists()
+
+
+def test_status_shows_the_primary_summary_model_even_with_a_low_base(tmp_path, monkeypatch) -> None:
+    from yoyackbot.codex import CodexContract
+
+    monkeypatch.setattr(CodexContract, "version_matches", lambda self: True)
+    monkeypatch.setattr(CodexContract, "authentication_ready", lambda self, directory: True)
+    config = settings(tmp_path / "db", YOYACK_CODEX_EXECUTABLE=str(tmp_path / "codex"),
+                      YOYACK_CODEX_REASONING_EFFORT="low")
+    assert model_label(config) == READY_MODEL
 
 
 def test_configured_model_other_than_the_contract_is_unknown(tmp_path: Path) -> None:

@@ -9,7 +9,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
-from yoyackbot.codex import DIET_MODEL, CodexContract, CodexContractError, CodexFailure
+from yoyackbot.codex import (
+    SUMMARY_EFFORT,
+    TERRA_MODEL,
+    CodexContract,
+    CodexContractError,
+    CodexFailure,
+)
 from yoyackbot.codex_runner import CodexRunError, SandboxedCodex, call_effort, call_model, fast_tier
 from yoyackbot.config import Settings
 from yoyackbot.domain import MessageRecord, SummaryMode, SummaryResult
@@ -52,14 +58,14 @@ from yoyackbot.timing import codex_call
 
 LOGGER = logging.getLogger(__name__)
 
-# 1.3.3 user decision: the judge and the idiom pick run at low; every other call keeps the
-# configured effort. Low is the lowest allowed, so this never raises a call above the setting.
+# The judge and idiom pick stay at low. Generation uses the same effort on fallback.
 LOW_EFFORT_CALLS = frozenset({"judge", "idiom_select"})
 # 1.4.0 user decision: a server's notices are rewritten for its tone at high.
 HIGH_EFFORT_CALLS = frozenset({"notices"})
 # 1.4.4c user decision: the diet review and the weekly advice (GPT-6.1 Terra) always run at medium,
 # whatever the configured effort.
 MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week"})
+SUMMARY_GENERATION_CALLS = frozenset({"summary", "summary_retry", "candidates", "candidates_retry"})
 # Fixed instructions, notes and quoted request/tone around the data block (well above today's).
 PROMPT_ALLOWANCE_BYTES = 65_536
 
@@ -180,31 +186,28 @@ class CodexSummaryEngine:
         source_bodies: Sequence[str], keys: frozenset[str], names: Sequence[str],
         skip_rating: bool, early: "asyncio.Task[list[str] | None] | None",
     ) -> SummaryResult:
-        workspace = InputWorkspace.create(root, data, inline=True)
-        result = await self._execute("summary", workspace, with_data(prompt_for(
+        result, body_model = await self._summary_call("summary", root, data, prompt_for(
             mode, note=request_note, skip_rating=skip_rating, tone=tone,
-        ), data))
+        ))
         issue = summary_issue(result, source_bodies, keys)
         ongoing = "none"
         if issue in (
             OutputIssue.SPEAKER_KEY, OutputIssue.HATE_TERM, OutputIssue.NO_BODY,
             OutputIssue.MESSAGE_KEY,
         ):
-            retry_workspace = InputWorkspace.create(root, data, inline=True)
-            result = await self._execute("summary_retry", retry_workspace, with_data(prompt_for(
+            result, body_model = await self._summary_call("summary_retry", root, data, prompt_for(
                 mode, note=request_note, skip_rating=skip_rating, tone=tone,
                 speaker_retry=issue is OutputIssue.SPEAKER_KEY,
                 hate_retry=issue is OutputIssue.HATE_TERM,
                 message_key_retry=issue is OutputIssue.MESSAGE_KEY,
-            ), data))
+            ))
         elif issue is None and narrator_mocks_ongoing(split_rating(result)[0]):
             ongoing = "retried"
-            retry_workspace = InputWorkspace.create(root, data, inline=True)
-            retried = await self._execute("summary_retry", retry_workspace, with_data(prompt_for(
+            retried, retry_model = await self._summary_call("summary_retry", root, data, prompt_for(
                 mode, note=request_note, skip_rating=skip_rating, ongoing_retry=True, tone=tone,
-            ), data))
+            ))
             if summary_issue(retried, source_bodies, keys) is None:
-                result = retried
+                result, body_model = retried, retry_model
         body, rating = split_rating(result)
         if summary_issue(result, source_bodies, keys) is not None:
             # Only an unusable rating may be dropped; a bad body is never published.
@@ -243,7 +246,7 @@ class CodexSummaryEngine:
             ongoing = "retried_left"
         posted = split_rating(text)[1] if rating is not None else None
         return SummaryResult(
-            text, self.runner.contract.model, len(included), status, ongoing, topic_critique(text),
+            text, body_model, len(included), status, ongoing, topic_critique(text),
             name_underline(text, list(speaker_labels(included).values())),
             rating_text=posted, rating_candidates=candidates, rating_similar=similar,
         )
@@ -342,31 +345,41 @@ class CodexSummaryEngine:
                 runner, timeout_seconds=max(runner.timeout_seconds, timeout_seconds),
             )
         async with self._slots:
-            return await self._on_diet_model("diet", workspace, with_data(prompt, data), runner)
+            answer, _ = await self._on_terra("diet", workspace, with_data(prompt, data), runner)
+            return answer
 
     async def diet_advice(self, prompt: str, data: bytes) -> str:
         """1.4.4: the week's advice from the bot's daily tallies; text only, no conversation.
         1.4.4b: on GPT-6.1 Terra."""
         root = self.settings.input_directory.absolute()
         async with self._slots:
-            return await self._on_diet_model(
+            answer, _ = await self._on_terra(
                 "diet_week", lambda: InputWorkspace.create(root, data, inline=True),
                 with_data(prompt, data),
             )
+            return answer
 
-    async def _on_diet_model(
+    async def _summary_call(
+        self, label: str, root: Path, data: bytes, prompt: str,
+    ) -> tuple[str, str]:
+        return await self._on_terra(
+            label, lambda: InputWorkspace.create(root, data, inline=True), with_data(prompt, data),
+        )
+
+    async def _on_terra(
         self, label: str, workspace: Callable[[], InputWorkspace], prompt: str,
         runner: object = None,
-    ) -> str:
-        """1.4.4b: Terra first; if the account cannot use it, the same request once on the
-        configured model. Every other failure is the caller's as before."""
+    ) -> tuple[str, str]:
+        """Return the answer and its model. Each attempt consumes a fresh workspace."""
         try:
-            return await self._execute(label, workspace(), prompt, runner=runner, model=DIET_MODEL)
+            answer = await self._execute(label, workspace(), prompt, runner=runner, model=TERRA_MODEL)
+            return answer, TERRA_MODEL
         except CodexRunError as exc:
             if exc.kind is not CodexFailure.MODEL:
                 raise
         LOGGER.warning("codex_model_fallback call=%s", label)
-        return await self._execute(label, workspace(), prompt, runner=runner)
+        answer = await self._execute(label, workspace(), prompt, runner=runner)
+        return answer, self.settings.codex_model
 
     async def rewrite_notices(self, prompt: str, data: bytes) -> str:
         """1.4.0: one batch of a server's notices in its tone; no conversation is involved."""
@@ -390,6 +403,7 @@ class CodexSummaryEngine:
         configured = getattr(getattr(self.runner, "contract", None), "reasoning_effort", None)
         effort = (
             "low" if label in LOW_EFFORT_CALLS else "high" if label in HIGH_EFFORT_CALLS
+            else SUMMARY_EFFORT if label in SUMMARY_GENERATION_CALLS
             else "medium" if label in MEDIUM_EFFORT_CALLS else configured
         )
         async with codex_call(label, effort), call_effort(effort), call_model(model):
@@ -403,9 +417,9 @@ class CodexSummaryEngine:
         return None. 1.3.3: the data rides in the prompt (D11); the judge gets no conversation."""
         lines = b"".join(json.dumps(item, ensure_ascii=False).encode() + b"\n" for item in extra)
         payload = data.rstrip(b"\n") + b"\n" + lines if conversation else lines
-        workspace = InputWorkspace.create(root, payload, inline=True)
         try:
-            return await self._execute(label, workspace, with_data(prompt, payload))
+            answer, _ = await self._summary_call(label, root, payload, prompt)
+            return answer
         except CodexRunError:
             return None
 
