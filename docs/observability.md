@@ -21,6 +21,12 @@
 
 이름은 허용 목록뿐이고 나머지는 숫자다. 메시지·프롬프트·답·CLI 출력은 남기지 않는다. 명령 해석 전에 거절된 요청(비주시·사용법 오류·수집 미완료)은 줄이 없다. 표로 보려면 서비스 호스트에서 `journalctl --namespace yoyackbot-dev -u yoyackbot-dev -o cat | python scripts/show_timings.py 5`를 실행한다.
 
+## 요약 시간 초과 확인
+
+1.4.4h부터 `YOYACK_CODEX_TIMEOUT_SECONDS`는 본문 생성 한 번의 기준 시간이다. `summary`와 `summary_retry`에 짧게 1배, 길게 2배, 자세히 3배를 적용한다. 기본값은 각각 120초, 240초, 360초다. 한줄평 후보와 심사는 기준 시간을 그대로 사용한다.
+
+요청 전체 시간 `duration_ms`에는 대기·재시도·전송 시간도 포함된다. 아래 120초 기준은 지연 조사에 쓴다. 실제 모델 시간 초과는 `summary_request`의 `failure_detail=timeout`과 같은 요청의 `request_timing`에서 해당 호출의 `start`와 `end`를 확인한다.
+
 ## 보존 및 알림
 
 개발 서비스는 `LogNamespace=yoyackbot-dev`로 분리한다. 설치 시 `deploy/journald-yoyackbot-dev.conf`를 `/etc/systemd/journald@yoyackbot-dev.conf`에 놓고 `systemctl restart systemd-journald@yoyackbot-dev.service`, `systemctl daemon-reload`, `systemctl restart yoyackbot-dev.service` 순으로 반영한다. 전용 journal은 최대 50 MiB, 파일당 5 MiB, 최대 7일 보존이며, 단위 로그는 분당 120건을 넘으면 억제한다. `journalctl --namespace=yoyackbot-dev -u yoyackbot-dev.service`로 확인한다. 이 분리는 다른 서비스의 로그 정책을 바꾸지 않는다.
