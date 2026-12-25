@@ -30,7 +30,7 @@ def main() -> None:
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     package = (REPO / "src/yoyackbot/__init__.py").read_text(encoding="utf-8")
-    assert version == project["project"]["version"] == "1.4.4.8"
+    assert version == project["project"]["version"] == "1.4.4.9"
     assert f'__version__ = "{version}"' in package
 
     matrix = (PLAN / "TEST_MATRIX.md").read_text()
@@ -495,6 +495,19 @@ def main() -> None:
     assert len(timeout_rows) == 1
     timeout_done = int("| DONE |" in timeout_rows[0])
 
+    topic_links = PLAN / "1.4.4i"
+    assert (topic_links / "01-topic-links.md").is_file()
+    topic_link_checks = re.findall(
+        r"^\| `(T144i-P1-[AB])` \|", (topic_links / "TEST_MATRIX.md").read_text(), re.MULTILINE
+    )
+    assert sorted(topic_link_checks) == ["T144i-P1-A", "T144i-P1-B"]
+    topic_link_rows = [
+        line for line in (topic_links / "STATUS.md").read_text().splitlines()
+        if line.startswith("| [1.4.4i-P1]")
+    ]
+    assert len(topic_link_rows) == 1
+    topic_link_done = int("| DONE |" in topic_link_rows[0])
+
     for document in [REPO / "README.md", *PLAN.rglob("*.md")]:
         text = document.read_text()
         assert text.count("```") % 2 == 0, f"unclosed fence: {document}"
@@ -545,7 +558,8 @@ def main() -> None:
         f"1.4.4e {edit_done}/2 phases, {len(edit_checks)} checks; "
         f"1.4.4f {marine_done}/1 phase, {len(marine_checks)} checks; "
         f"1.4.4g {summary_model_done}/1 phase, {len(summary_model_checks)} checks; "
-        f"1.4.4h {timeout_done}/1 phase, {len(timeout_checks)} checks"
+        f"1.4.4h {timeout_done}/1 phase, {len(timeout_checks)} checks; "
+        f"1.4.4i {topic_link_done}/1 phase, {len(topic_link_checks)} checks"
     )
 
 

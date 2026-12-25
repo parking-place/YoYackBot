@@ -28,7 +28,13 @@ from yoyackbot.idiom import (
 )
 from yoyackbot.idiom import parse_candidates as parse_idiom_candidates
 from yoyackbot.idiom import parse_choice as parse_idiom_choice
-from yoyackbot.input_files import InputWorkspace, message_keys, serialize_conversation, with_data
+from yoyackbot.input_files import (
+    InputWorkspace,
+    message_keys,
+    ordered_messages,
+    serialize_conversation,
+    with_data,
+)
 from yoyackbot.output_quality import (
     OutputIssue,
     inspect_output,
@@ -55,6 +61,7 @@ from yoyackbot.summary_prompt import (
     rating_judge_prompt,
 )
 from yoyackbot.timing import codex_call
+from yoyackbot.topic_links import clean_model_text, extract_topic_starts
 
 LOGGER = logging.getLogger(__name__)
 
@@ -140,19 +147,17 @@ class CodexSummaryEngine:
         tone: str | None = None,
         fast: bool = False,
     ) -> SummaryResult:
-        included = [item for item in messages if item.message_id != trigger_message_id]
+        included = ordered_messages(messages, trigger_message_id)
         if not included:
             raise ValueError("Summary requires at least one eligible message")
         data = serialize_conversation(
             included, channel_name=channel_name, range_label=range_label,
             trigger_message_id=trigger_message_id, max_bytes=self.settings.max_input_bytes,
-            on_size=on_input_size, request_note=request_note,
+            on_size=on_input_size, request_note=request_note, number_messages=True,
         )
         root = self.settings.input_directory.absolute()
         source_bodies = [item.content for item in included]
-        keys = frozenset(message_keys(sorted(
-            included, key=lambda item: (item.created_at, item.message_id),
-        )).values())
+        keys = frozenset(message_keys(included).values())
         names = [*speaker_labels(included).values(), *(item.author_name for item in included)]
         skip_rating = request_note is not None and wants_no_rating(request_note)
         early: asyncio.Task[list[str] | None] | None = None
@@ -192,28 +197,32 @@ class CodexSummaryEngine:
         source_bodies: Sequence[str], keys: frozenset[str], names: Sequence[str],
         skip_rating: bool, early: "asyncio.Task[list[str] | None] | None",
     ) -> SummaryResult:
-        result, body_model = await self._summary_call("summary", root, data, prompt_for(
-            mode, note=request_note, skip_rating=skip_rating, tone=tone,
-        ), mode=mode)
+        async def generate(label: str, **retry: bool) -> tuple[str, str, tuple[int | None, ...]]:
+            prompt = prompt_for(
+                mode, note=request_note, skip_rating=skip_rating, tone=tone, **retry,
+            )
+            raw, model = await self._summary_call(label, root, data, prompt, mode=mode)
+            text, starts = extract_topic_starts(raw, included)
+            return text, model, starts
+
+        result, body_model, starts = await generate("summary")
         issue = summary_issue(result, source_bodies, keys)
         ongoing = "none"
         if issue in (
             OutputIssue.SPEAKER_KEY, OutputIssue.HATE_TERM, OutputIssue.NO_BODY,
             OutputIssue.MESSAGE_KEY,
         ):
-            result, body_model = await self._summary_call("summary_retry", root, data, prompt_for(
-                mode, note=request_note, skip_rating=skip_rating, tone=tone,
+            result, body_model, starts = await generate(
+                "summary_retry",
                 speaker_retry=issue is OutputIssue.SPEAKER_KEY,
                 hate_retry=issue is OutputIssue.HATE_TERM,
                 message_key_retry=issue is OutputIssue.MESSAGE_KEY,
-            ), mode=mode)
+            )
         elif issue is None and narrator_mocks_ongoing(split_rating(result)[0]):
             ongoing = "retried"
-            retried, retry_model = await self._summary_call("summary_retry", root, data, prompt_for(
-                mode, note=request_note, skip_rating=skip_rating, ongoing_retry=True, tone=tone,
-            ), mode=mode)
+            retried, retry_model, retry_starts = await generate("summary_retry", ongoing_retry=True)
             if summary_issue(retried, source_bodies, keys) is None:
-                result, body_model = retried, retry_model
+                result, body_model, starts = retried, retry_model, retry_starts
         body, rating = split_rating(result)
         if summary_issue(result, source_bodies, keys) is not None:
             # Only an unusable rating may be dropped; a bad body is never published.
@@ -255,6 +264,7 @@ class CodexSummaryEngine:
             text, body_model, len(included), status, ongoing, topic_critique(text),
             name_underline(text, list(speaker_labels(included).values())),
             rating_text=posted, rating_candidates=candidates, rating_similar=similar,
+            topic_starts=starts,
         )
 
     async def idiom(
@@ -431,7 +441,7 @@ class CodexSummaryEngine:
         payload = data.rstrip(b"\n") + b"\n" + lines if conversation else lines
         try:
             answer, _ = await self._summary_call(label, root, payload, prompt)
-            return answer
+            return clean_model_text(answer)
         except CodexRunError:
             return None
 

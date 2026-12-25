@@ -52,9 +52,11 @@ def _mentions(content: str, names: dict[int, str]) -> str:
 
 def _message_line(
     item: MessageRecord, speaker: str, name: str, body: str,
-    *, key: str | None = None, reply_to: str | None = None,
+    *, key: str | None = None, reply_to: str | None = None, number: int | None = None,
 ) -> str:
     line: dict[str, object] = {"type": "message"}
+    if number is not None:
+        line["n"] = number
     if key is not None:
         line["id"] = key
     line.update({
@@ -67,7 +69,8 @@ def _message_line(
     if reply_to is not None:
         line["reply_to"] = reply_to
     line["attachment_present"] = item.has_attachment
-    return json.dumps(line, ensure_ascii=False)
+    # Compact numbered rows so topic references do not reduce the input budget.
+    return json.dumps(line, ensure_ascii=False, separators=(",", ":") if number is not None else None)
 
 
 def message_keys(ordered: Sequence[MessageRecord]) -> dict[int, str]:
@@ -91,8 +94,18 @@ def message_keys(ordered: Sequence[MessageRecord]) -> dict[int, str]:
 # The smallest possible message line (empty name and body, first speaker, whole second);
 # reading stops once this many bytes per row can no longer fit the model input.
 MIN_MESSAGE_LINE_BYTES = len(_message_line(
-    MessageRecord(1, 1, 1, 1, "", "", datetime(2000, 1, 1, tzinfo=UTC)), "P1", "", "",
+    MessageRecord(1, 1, 1, 1, "", "", datetime(2000, 1, 1, tzinfo=UTC)), "P1", "", "", number=1,
 ).encode("utf-8")) + 1
+
+
+def ordered_messages(
+    messages: Sequence[MessageRecord], trigger_message_id: int | None,
+) -> list[MessageRecord]:
+    """Use the same request-local order for the numbered rows and their destinations."""
+    return sorted(
+        (item for item in messages if item.message_id != trigger_message_id),
+        key=lambda item: (item.created_at, item.message_id),
+    )
 
 
 def serialize_conversation(
@@ -104,14 +117,12 @@ def serialize_conversation(
     max_bytes: int,
     on_size: Callable[[int], None] | None = None,
     request_note: str | None = None,
+    number_messages: bool = False,
 ) -> bytes:
     """Use JSON lines so quoted names and multiline bodies cannot forge record boundaries."""
     if max_bytes < 1:
         raise ValueError("max_bytes must be positive")
-    ordered = sorted(
-        (item for item in messages if item.message_id != trigger_message_id),
-        key=lambda item: (item.created_at, item.message_id),
-    )
+    ordered = ordered_messages(messages, trigger_message_id)
     names = speaker_labels(ordered)
     speakers = {author_id: f"P{index}" for index, author_id in enumerate(names, start=1)}
     scope = {"type": "scope", "channel": _name(channel_name), "range": _name(range_label),
@@ -121,11 +132,12 @@ def serialize_conversation(
         scope["request_note"] = request_note
     lines = [json.dumps(scope, ensure_ascii=False)]
     keys = message_keys(ordered)
-    for item in ordered:
+    for number, item in enumerate(ordered, 1):
         lines.append(_message_line(
             item, speakers[item.author_id], names[item.author_id], _mentions(item.content, names),
             key=keys.get(item.message_id),
             reply_to=keys.get(item.reply_to_message_id) if item.reply_to_message_id else None,
+            number=number if number_messages else None,
         ))
     data = ("\n".join(lines) + "\n").encode("utf-8")
     if on_size is not None:

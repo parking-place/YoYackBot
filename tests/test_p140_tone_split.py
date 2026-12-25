@@ -36,7 +36,7 @@ def flat(text: str) -> str:
 # T140-P4-A ------------------------------------------------------------------------------
 
 def test_fixed_rules_live_outside_the_tone_paragraph() -> None:
-    assert PROMPT_VERSION == "1.4.0-p6-v1"
+    assert PROMPT_VERSION == "1.4.4i-p1-v1"
     fixed = flat(SUMMARY_PROMPT)
     for phrase in FIXED:
         assert phrase in fixed, phrase

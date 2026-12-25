@@ -45,6 +45,7 @@
 - [1.4.4f `/말투` 해병 프리셋](Plans/0.DevelopPhase/1.4.4f/README.md)
 - [1.4.4g 요약 모델을 GPT-6.1 Terra medium으로 전환](Plans/0.DevelopPhase/1.4.4g/README.md)
 - [1.4.4h 요약 상세도별 본문 생성 제한 시간](Plans/0.DevelopPhase/1.4.4h/README.md)
+- [1.4.4i 요약 주제별 첫 메시지 링크](Plans/0.DevelopPhase/1.4.4i/README.md)
 - [프로젝트 비평·버그·기능 제안](Plans/1.Improvements/README.md)
 - [단계별 진행 상태](Plans/0.DevelopPhase/STATUS.md)
 - [각 단계의 GitHub 업로드 완료 규칙](Plans/0.DevelopPhase/GIT_WORKFLOW.md)

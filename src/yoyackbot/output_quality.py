@@ -227,6 +227,11 @@ _GROUP_HEADINGS = frozenset({
 _NOT_WORD = re.compile(r"[^\w\s]")
 
 
+def is_group_heading(title: str) -> bool:
+    """Decision, ongoing and notice headings do not describe individual topics."""
+    return " ".join(_NOT_WORD.sub("", title).split()) in _GROUP_HEADINGS
+
+
 @dataclass(frozen=True)
 class TopicSection:
     content_lines: int
@@ -251,7 +256,7 @@ def topic_sections(text: str) -> list[TopicSection]:
         heading = _TOPIC_HEADING.match(line)
         if heading:
             title = heading.group(1) or heading.group(2)
-            if " ".join(_NOT_WORD.sub("", title).split()) in _GROUP_HEADINGS:
+            if is_group_heading(title):
                 current = None
             else:
                 current = [0, 0]
