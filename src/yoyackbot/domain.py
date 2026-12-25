@@ -112,6 +112,8 @@ class SummaryResult:
     rating_text: str | None = None
     rating_candidates: int = 0
     rating_similar: int = 0
+    # One verified source ID (or None) per Markdown heading, in display order.
+    topic_starts: tuple[int | None, ...] = ()
 
 
 @dataclass(frozen=True)
