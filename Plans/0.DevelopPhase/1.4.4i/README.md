@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-topic-links.md) | 주제별 시작점 선택, 링크 표시 검증과 운영 반영 | PUSH_PENDING |
+| [P1](01-topic-links.md) | 주제별 시작점 선택, 링크 표시 검증과 운영 반영 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
