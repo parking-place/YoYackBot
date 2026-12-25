@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4i-P1](01-topic-links.md) | 요약 주제별 첫 메시지 링크 | IN_PROGRESS | 진행 중 |
+| [1.4.4i-P1](01-topic-links.md) | 요약 주제별 첫 메시지 링크 | PUSH_PENDING | [검증 자료](../evidence/1.4.4i-P1.md) |
