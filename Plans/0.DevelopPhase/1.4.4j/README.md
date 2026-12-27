@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-auto-range.md) | 최근 대화 선택, 범위 안내와 요약 검증 | PUSH_PENDING |
+| [P1](01-auto-range.md) | 최근 대화 선택, 범위 안내와 요약 검증 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
