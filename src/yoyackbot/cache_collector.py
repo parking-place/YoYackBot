@@ -15,6 +15,7 @@ from yoyackbot.input_files import MIN_MESSAGE_LINE_BYTES, ConversationTooLarge
 from yoyackbot.long_range import LongRangeError, LongRangeFailure
 from yoyackbot.message_store import SQLiteMessageStore
 from yoyackbot.range_collection import CollectionError, CollectionFailure
+from yoyackbot.speaker_names import with_guild_names
 from yoyackbot.summary_window import ShortenedRange, SummaryInput
 from yoyackbot.watch_store import SQLiteWatchStore, WatchStoreError
 
@@ -51,6 +52,8 @@ class CacheCollectionOutcome(CollectionOutcome):
 
     cache_generation: tuple[str, int] | None = None
     shortened: ShortenedRange | None = None
+    # The raw messages remain the comparison baseline for edits, deletions and publication.
+    summary_messages: tuple[MessageRecord, ...] | None = None
 
 
 class CacheOnlyCollector:
@@ -164,6 +167,7 @@ class CacheOnlyCollector:
                     floor, request.accepted_at - timedelta(days=self.max_days),
                 ))
             shortened = None
+            summary_rows = None
             if summary_input is not None:
                 # One bounded read, newest first. The extra row proves a wider interval
                 # would overflow, even if its older portion was never loaded.
@@ -173,10 +177,15 @@ class CacheOnlyCollector:
                     exclude_id=request.trigger_message_id, max_bytes=self.max_content_bytes,
                     anchor_message_id=request.anchor_message_id, include_overflow=True,
                 )
-                selected_rows, shortened = await asyncio.to_thread(
-                    summary_input.fit, request, tuple(reversed(rows)),
+                originals = tuple(reversed(rows))
+                named = await with_guild_names(channel.guild, originals)
+                summary_rows, shortened = await asyncio.to_thread(
+                    summary_input.fit, request, named,
                     max_bytes=self.max_content_bytes, max_count=self.max_count,
                 )
+                # fit always returns a contiguous suffix. Never compare a new nickname
+                # against the one stored when the message was originally observed.
+                selected_rows = originals[len(originals) - len(summary_rows):]
                 if shortened is not None:
                     request = shortened.request
                     start = request.start or selected_rows[0].created_at
@@ -215,6 +224,8 @@ class CacheOnlyCollector:
             # expired rows respects policy; pending/unverified rows are never filtered away.
             final_floor = self.cutoff()
             selected_rows = tuple(row for row in selected_rows if row.created_at >= final_floor)
+            if summary_rows is not None:
+                summary_rows = summary_rows[len(summary_rows) - len(selected_rows):]
             await self.validate_selection(guild_id, channel_id, generation, selected_rows)
             searched_since = min(request.accepted_at, max(searched_since, final_floor))
             if request.kind is RequestKind.COUNT:
@@ -223,7 +234,7 @@ class CacheOnlyCollector:
             return CacheCollectionOutcome(
                 selected_rows, shortage, searched_since, 0, False,
                 cache_count=len(selected_rows), history_count=0,
-                cache_generation=generation, shortened=shortened,
+                cache_generation=generation, shortened=shortened, summary_messages=summary_rows,
             )
         except WatchStoreError as exc:
             raise CollectionUnavailable("Channel settings are unavailable") from exc

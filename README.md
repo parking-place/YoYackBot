@@ -47,6 +47,7 @@
 - [1.4.4h 요약 상세도별 본문 생성 제한 시간](Plans/0.DevelopPhase/1.4.4h/README.md)
 - [1.4.4i 요약 주제별 첫 메시지 링크](Plans/0.DevelopPhase/1.4.4i/README.md)
 - [1.4.4j 요약 범위 자동 조정](Plans/0.DevelopPhase/1.4.4j/README.md)
+- [1.4.4k 요약에 서버 닉네임 사용](Plans/0.DevelopPhase/1.4.4k/README.md)
 - [프로젝트 비평·버그·기능 제안](Plans/1.Improvements/README.md)
 - [단계별 진행 상태](Plans/0.DevelopPhase/STATUS.md)
 - [각 단계의 GitHub 업로드 완료 규칙](Plans/0.DevelopPhase/GIT_WORKFLOW.md)
