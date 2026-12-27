@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4j-P1](01-auto-range.md) | 요약 범위 자동 조정 | IN_PROGRESS | 진행 중 |
+| [1.4.4j-P1](01-auto-range.md) | 요약 범위 자동 조정 | PUSH_PENDING | [검증 자료](../evidence/1.4.4j-P1.md) |
