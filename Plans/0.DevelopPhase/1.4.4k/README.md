@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-guild-nicknames.md) | 서버별 이름 선택, 요약 검증과 배포 | PUSH_PENDING |
+| [P1](01-guild-nicknames.md) | 서버별 이름 선택, 요약 검증과 배포 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
