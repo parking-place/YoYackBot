@@ -658,8 +658,11 @@ class SummaryWorkflow:
                 if not await can_continue():
                     raise JobInvalidated
             metrics.model_result = "running"
+            model_messages = outcome.messages
+            if isinstance(outcome, CacheCollectionOutcome) and outcome.summary_messages is not None:
+                model_messages = outcome.summary_messages
             result = await self._summarize_guarded(
-                outcome.messages, channel_name=summary_input.channel_name,
+                model_messages, channel_name=summary_input.channel_name,
                 trigger_message_id=request.requested_range.trigger_message_id,
                 mode=request.mode, request_note=request.request_note, channel=channel,
                 lease=lease, metrics=metrics, can_continue=can_continue,
