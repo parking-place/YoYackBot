@@ -11,10 +11,11 @@ from yoyackbot.backfill import BackfillError, SQLiteBackfillStore, summary_ready
 from yoyackbot.collection import CollectionOutcome, CollectionUnavailable
 from yoyackbot.count_collection import CountError, CountFailure
 from yoyackbot.domain import MessageRecord, RangeRequest, RequestKind
-from yoyackbot.input_files import ConversationTooLarge
+from yoyackbot.input_files import MIN_MESSAGE_LINE_BYTES, ConversationTooLarge
 from yoyackbot.long_range import LongRangeError, LongRangeFailure
 from yoyackbot.message_store import SQLiteMessageStore
 from yoyackbot.range_collection import CollectionError, CollectionFailure
+from yoyackbot.summary_window import ShortenedRange, SummaryInput
 from yoyackbot.watch_store import SQLiteWatchStore, WatchStoreError
 
 # One debounce window, a worker tick and a short HTTP allowance.
@@ -49,6 +50,7 @@ class CacheCollectionOutcome(CollectionOutcome):
     """Keep the verified cache generation attached to this immutable selection."""
 
     cache_generation: tuple[str, int] | None = None
+    shortened: ShortenedRange | None = None
 
 
 class CacheOnlyCollector:
@@ -111,22 +113,24 @@ class CacheOnlyCollector:
         self, channel: discord.TextChannel, *, guild_id: int, channel_id: int,
         request: RangeRequest,
         can_continue: Callable[[], Awaitable[bool]] | None = None,
+        summary_input: SummaryInput | None = None,
     ) -> CollectionOutcome:
         """Give only affected requests one chance to reselect before model admission."""
         try:
             return await self._select(
-                channel, guild_id, channel_id, request, can_continue,
+                channel, guild_id, channel_id, request, can_continue, summary_input,
             )
         except SelectionNotReady as exc:
             if not exc.pending:
                 raise
         await asyncio.sleep(EDIT_WAIT_SECONDS)
         # Re-read even for count requests: a confirmed deletion changes the Nth message.
-        return await self._select(channel, guild_id, channel_id, request, can_continue)
+        return await self._select(channel, guild_id, channel_id, request, can_continue, summary_input)
 
     async def _select(
         self, channel: discord.TextChannel, guild_id: int, channel_id: int,
         request: RangeRequest, can_continue: Callable[[], Awaitable[bool]] | None,
+        summary_input: SummaryInput | None = None,
     ) -> CollectionOutcome:
         if (
             getattr(channel, "type", None) is not discord.ChannelType.text
@@ -152,7 +156,31 @@ class CacheOnlyCollector:
                 ):
                     raise LongRangeError(LongRangeFailure.TOO_OLD)
                 start = min(request.accepted_at, max(request.start, floor))
-                # Bounded reads refuse an oversized range before the whole period is loaded.
+            else:
+                assert request.count is not None
+                if request.count > self.max_count:
+                    raise CountError(CountFailure.INVALID_COUNT)
+                start = min(request.accepted_at, max(
+                    floor, request.accepted_at - timedelta(days=self.max_days),
+                ))
+            shortened = None
+            if summary_input is not None:
+                # One bounded read, newest first. The extra row proves a wider interval
+                # would overflow, even if its older portion was never loaded.
+                rows = await asyncio.to_thread(
+                    self.messages.latest, guild_id, channel_id, start, request.accepted_at,
+                    request.count or self.max_content_bytes // MIN_MESSAGE_LINE_BYTES + 1,
+                    exclude_id=request.trigger_message_id, max_bytes=self.max_content_bytes,
+                    anchor_message_id=request.anchor_message_id, include_overflow=True,
+                )
+                selected_rows, shortened = await asyncio.to_thread(
+                    summary_input.fit, request, tuple(reversed(rows)),
+                    max_bytes=self.max_content_bytes, max_count=self.max_count,
+                )
+                if shortened is not None:
+                    request = shortened.request
+                    start = request.start or selected_rows[0].created_at
+            elif request.kind is RequestKind.TIME:
                 selected_rows = tuple(
                     row for row in await asyncio.to_thread(
                         self.messages.recent, guild_id, channel_id, start, request.accepted_at,
@@ -161,21 +189,18 @@ class CacheOnlyCollector:
                     if request.anchor_message_id is None or row.created_at > start
                     or row.message_id >= request.anchor_message_id
                 )
-                shortage = 0
-                searched_since = start
             else:
                 assert request.count is not None
-                if request.count > self.max_count:
-                    raise CountError(CountFailure.INVALID_COUNT)
-                start = min(request.accepted_at, max(
-                    floor, request.accepted_at - timedelta(days=self.max_days),
-                ))
                 rows = await asyncio.to_thread(
                     self.messages.latest, guild_id, channel_id, start, request.accepted_at,
                     request.count, exclude_id=request.trigger_message_id,
                     max_bytes=self.max_content_bytes,
                 )
                 selected_rows = tuple(sorted(rows, key=lambda row: (row.created_at, row.message_id)))
+            shortage = 0
+            searched_since = start
+            if request.kind is RequestKind.COUNT:
+                assert request.count is not None
                 shortage = request.count - len(selected_rows)
                 searched_since = start if shortage else selected_rows[0].created_at
             if sum(len(row.content.encode("utf-8")) for row in selected_rows) > self.max_content_bytes:
@@ -198,7 +223,7 @@ class CacheOnlyCollector:
             return CacheCollectionOutcome(
                 selected_rows, shortage, searched_since, 0, False,
                 cache_count=len(selected_rows), history_count=0,
-                cache_generation=generation,
+                cache_generation=generation, shortened=shortened,
             )
         except WatchStoreError as exc:
             raise CollectionUnavailable("Channel settings are unavailable") from exc

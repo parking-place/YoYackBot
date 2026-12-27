@@ -145,9 +145,9 @@ def request(kind=RequestKind.TIME) -> SummaryRequest:
 
 
 @pytest.mark.parametrize("kind", [RequestKind.TIME, RequestKind.COUNT])
-def test_oversized_range_fails_before_model_publication_and_cooldown(tmp_path, monkeypatch, kind):
+def test_oversized_latest_row_fails_before_model_publication_and_cooldown(tmp_path, monkeypatch, kind):
     async def scenario():
-        context = runtime(tmp_path, monkeypatch, max_bytes=50_000)
+        context = runtime(tmp_path, monkeypatch, max_bytes=len(BODY) - 1)
         fill(context.path, 3_000)
         notices = AsyncMock()
         await context.workflow.run(request(kind), context.channel, context.lease, notices)
@@ -165,15 +165,17 @@ def test_final_jsonl_metadata_bound_runs_before_any_workspace_or_model(tmp_path,
 
     async def scenario():
         context = runtime(
-            tmp_path, monkeypatch, max_bytes=900,
+            tmp_path, monkeypatch, max_bytes=260,
             engine=lambda settings: CodexSummaryEngine(settings, runner),
         )
-        fill(context.path, 3, body="c" * 100)
+        fill(context.path, 1, body="c" * 100)
         rows = context.workflow.collector.messages.recent(1, 2, NOW - timedelta(days=1), NOW)
-        # The cache read fits; only the serialized metadata pushes it over the limit.
-        assert max(sum(len(r.content) for r in rows), len(rows) * MIN_MESSAGE_LINE_BYTES) <= 900
-        assert len(serialize_conversation(rows, channel_name="합성 채널", range_label="x",
-                                          trigger_message_id=None, max_bytes=10_000)) > 900
+        # Even the only message fits the cache read but exceeds the final JSONL budget.
+        assert max(len(rows[0].content), MIN_MESSAGE_LINE_BYTES) <= 260
+        assert len(serialize_conversation(
+            rows, channel_name="합성 채널", range_label="선택한 대화",
+            trigger_message_id=None, max_bytes=10_000, number_messages=True,
+        )) > 260
         notices = AsyncMock()
         await context.workflow.run(request(), context.channel, context.lease, notices)
         assert notices.await_args_list[-1].args == (INPUT_TOO_LARGE_NOTICE,)
@@ -189,7 +191,7 @@ def test_input_too_large_metric_is_recorded(tmp_path, monkeypatch, caplog):
     caplog.set_level(logging.INFO, logger="yoyackbot.metrics")
 
     async def scenario():
-        context = runtime(tmp_path, monkeypatch, max_bytes=50_000)
+        context = runtime(tmp_path, monkeypatch, max_bytes=len(BODY) - 1)
         fill(context.path, 3_000)
         await context.workflow.run(request(), context.channel, context.lease, AsyncMock())
 
