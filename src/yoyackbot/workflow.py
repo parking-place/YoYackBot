@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 import discord
@@ -40,9 +40,10 @@ from yoyackbot.ops import IdiomMetrics, RequestMetrics, SelfRoastMetrics
 from yoyackbot.publisher import DiscordSummaryPublisher, PartialPublicationError
 from yoyackbot.range_collection import CollectionError
 from yoyackbot.rating_pool import SQLiteRecentRatings
-from yoyackbot.scope import busy_notice, start_notice
+from yoyackbot.scope import busy_notice, shortened_notice, start_notice
 from yoyackbot.speed import SQLiteSpeedStore
 from yoyackbot.state import AdmissionKind, ChannelStates, CooldownKind
+from yoyackbot.summary_window import SUMMARY_RANGE_LABEL, SummaryInput
 from yoyackbot.tone import SQLiteToneStore
 from yoyackbot.tone_presets import find_preset
 from yoyackbot.usage import USAGE_EXHAUSTED_NOTICE
@@ -124,7 +125,7 @@ class SummaryWorkflow:
             raise JobInvalidated
         model_started = time.monotonic()
         model = asyncio.create_task(self.engine.summarize(
-            messages, channel_name=channel_name, range_label="선택한 대화",
+            messages, channel_name=channel_name, range_label=SUMMARY_RANGE_LABEL,
             trigger_message_id=trigger_message_id, mode=mode, request_note=request_note,
             on_input_size=lambda size: setattr(metrics, "input_bytes", size),
             recent_ratings=tuple(recent_ratings), tone=tone, fast=fast,
@@ -617,11 +618,13 @@ class SummaryWorkflow:
                 return True
 
             collecting_since = time.monotonic()
+            summary_input = SummaryInput(channel.name, request.request_note)
             try:
                 outcome = await self.collector.collect(
                     channel, guild_id=guild_id, channel_id=channel_id,
                     request=request.requested_range,
                     can_continue=can_continue,
+                    summary_input=summary_input,
                 )
             finally:
                 metrics.collection_ms = max(
@@ -639,9 +642,24 @@ class SummaryWorkflow:
                 return
             if not await can_continue():
                 raise JobInvalidated
+            if isinstance(outcome, CacheCollectionOutcome) and outcome.shortened is not None:
+                reduced = outcome.shortened
+                request = replace(request, requested_range=reduced.request, scope=reduced.scope)
+                try:
+                    await send_notice(shortened_notice(reduced.scope, request.mode))
+                except (discord.DiscordException, OSError):
+                    metrics.outcome = "notice_error"
+                    metrics.error_kind = "send"
+                    metrics.failure_detail = "send"
+                    LOGGER.warning("summary_shortened_notice_failed")
+                    return
+                if admission.job is not None:
+                    admission.job.scope = reduced.scope
+                if not await can_continue():
+                    raise JobInvalidated
             metrics.model_result = "running"
             result = await self._summarize_guarded(
-                outcome.messages, channel_name=channel.name,
+                outcome.messages, channel_name=summary_input.channel_name,
                 trigger_message_id=request.requested_range.trigger_message_id,
                 mode=request.mode, request_note=request.request_note, channel=channel,
                 lease=lease, metrics=metrics, can_continue=can_continue,

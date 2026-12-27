@@ -581,8 +581,10 @@ class SQLiteMessageStore:
         exclude_id: int | None = None,
         max_bytes: int | None = None,
         on_rows: Callable[[int], None] | None = None,
+        anchor_message_id: int | None = None,
+        include_overflow: bool = False,
     ) -> Sequence[MessageRecord]:
-        """Return at most limit cached messages, newest first, for a count request."""
+        """Return the newest rows. A summary may retain the first over-budget row as a boundary."""
         if limit < 1:
             raise ValueError("limit must be positive")
         start_us, end_us = _microseconds(start), _microseconds(end)
@@ -591,18 +593,24 @@ class SQLiteMessageStore:
         start_us = max(start_us, self._cutoff_us())
         if start_us >= end_us:
             return []
+        anchor = ""
+        params = (guild_id, channel_id, start_us, end_us, exclude_id, exclude_id)
+        if anchor_message_id is not None:
+            anchor = "AND (m.created_at_us>? OR m.message_id>=?) "
+            params += (_microseconds(start), anchor_message_id)
         return self._read(
             _SELECT_WITH_REPLY
             + "WHERE m.guild_id=? AND m.channel_id=? AND m.created_at_us>=? "
-            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + _NOT_IDIOM_COMMAND +
+            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + anchor + _NOT_IDIOM_COMMAND +
             "ORDER BY m.created_at_us DESC, m.message_id DESC LIMIT ?",
-            (guild_id, channel_id, start_us, end_us, exclude_id, exclude_id, limit),
+            (*params, limit),
             failure="Latest message read failed", max_bytes=max_bytes, on_rows=on_rows,
+            include_overflow=include_overflow,
         )
 
     def _read(
         self, query: str, parameters: tuple, *, failure: str, max_bytes: int | None,
-        on_rows: Callable[[int], None] | None,
+        on_rows: Callable[[int], None] | None, include_overflow: bool = False,
     ) -> list[MessageRecord]:
         """Fetch bounded batches; the byte check runs before the next batch is materialized.
 
@@ -627,6 +635,9 @@ class SQLiteMessageStore:
                                 if max(
                                     content_bytes, (len(records) + 1) * MIN_MESSAGE_LINE_BYTES,
                                 ) > max_bytes:
+                                    if include_overflow:
+                                        records.append(record)
+                                        return records
                                     raise ConversationTooLarge(
                                         "Cached conversation exceeds configured input size"
                                     )

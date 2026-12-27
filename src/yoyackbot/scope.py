@@ -62,6 +62,17 @@ def start_notice(scope: RangeScope, mode: SummaryMode) -> str:
     return f"{notice}\n{REPLY_IGNORED_LINE}" if scope.ignored_range else notice
 
 
+def shortened_notice(scope: RangeScope, mode: SummaryMode) -> str:
+    """Announce the actual recent interval or message count before summarizing it."""
+    if scope.kind is OptionKind.COUNT:
+        subject = f"{scope.text} 메시지만"
+    elif scope.kind in (OptionKind.HOURS, OptionKind.MINUTES):
+        subject = f"{scope.text} 전까지"
+    else:
+        raise ValueError("A shortened scope needs hours, minutes or a message count")
+    return f"📚 대화가 너무 많으니 {subject} {MODE_WORDS[mode]}요약하겠소. ✂️"
+
+
 def busy_notice(scope: RangeScope, mode: SummaryMode) -> str:
     if scope.kind is OptionKind.MINUTES:
         subject = f"{scope.text}간의"

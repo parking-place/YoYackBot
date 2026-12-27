@@ -95,6 +95,8 @@ _ENTRIES = (
     Notice("summary.queue_timeout", "⌛ 요약 대기 시간이 지났소. 다시 시도하시오. 🔁"),
     Notice("summary.closing", "🔌 봇이 종료 중이오. 잠시 후 다시 시도하시오. 💤"),
     Notice("summary.too_large", "📚 요약할 대화가 너무 많소. 기간이나 메시지 개수를 줄여 다시 명하시오. ✂️"),
+    Notice("summary.shortened_time", "📚 대화가 너무 많으니 {scope} 전까지 {mode}요약하겠소. ✂️"),
+    Notice("summary.shortened_count", "📚 대화가 너무 많으니 최근 {count}개 메시지만 {mode}요약하겠소. ✂️"),
     Notice("summary.note_too_long", "✂️ 추가 요청은 200자까지만 알아듣겠소. 📏"),
     Notice("summary.header", "🗓️ {label}부터 지금까지의 요약이오."),
     Notice("summary.header_clock", "🗓️ {label}부터 지금까지의 요약이오. (⏰ 기준: {clock} KST)"),

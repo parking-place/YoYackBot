@@ -34,7 +34,7 @@ class AdmissionKind(Enum):
 
 @dataclass(eq=False)
 class ActiveJob:
-    """The first admitted request's fixed scope; later requests only read it."""
+    """Only the admitted request can update its scope after a range adjustment."""
 
     scope: RangeScope | None
     mode: SummaryMode = SummaryMode.SHORT
