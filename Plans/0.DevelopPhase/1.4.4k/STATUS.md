@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4k-P1](01-guild-nicknames.md) | 요약에 서버 닉네임 사용 | IN_PROGRESS | 진행 중 |
+| [1.4.4k-P1](01-guild-nicknames.md) | 요약에 서버 닉네임 사용 | PUSH_PENDING | [검증 자료](../evidence/1.4.4k-P1.md) |
