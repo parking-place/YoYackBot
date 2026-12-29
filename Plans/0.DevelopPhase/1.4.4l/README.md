@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-speech-style.md) | 말투 분석과 게시, 중복 요청 및 쿨타임 처리, 검증과 배포 | PUSH_PENDING |
+| [P1](01-speech-style.md) | 말투 분석과 게시, 중복 요청 및 쿨타임 처리, 검증과 배포 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
