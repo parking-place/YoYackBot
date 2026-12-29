@@ -1,3 +1,3 @@
 """YoYackBot package."""
 
-__version__ = "1.4.4.11"
+__version__ = "1.4.4.12"

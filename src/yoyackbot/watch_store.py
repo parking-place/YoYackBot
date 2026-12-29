@@ -16,6 +16,7 @@ import discord
 from yoyackbot.backfill_state import start_progress
 from yoyackbot.channel_config import ConcurrentUpdate
 
+COOLDOWN_TABLES = ("summary_cooldowns", "idiom_cooldowns", "style_cooldowns")
 _RETENTION_US = 30 * 24 * 60 * 60 * 1_000_000
 
 
@@ -296,21 +297,27 @@ class SQLiteWatchStore:
                         "WHERE w.guild_id=recent_ratings.guild_id "
                         "AND w.channel_id=recent_ratings.channel_id)"
                     )
-                    # 1.3.1: `!!말하자면` success cooldowns, counted apart from summaries.
+                    # Avoid scanning a large channel for a member with only a few posts.
                     connection.execute(
-                        "CREATE TABLE IF NOT EXISTS idiom_cooldowns ("
-                        "guild_id INTEGER NOT NULL CHECK(guild_id > 0), "
-                        "channel_id INTEGER NOT NULL CHECK(channel_id > 0), "
-                        "last_success_us INTEGER NOT NULL, "
-                        "expires_at_us INTEGER NOT NULL, "
-                        "PRIMARY KEY(guild_id, channel_id), "
-                        "CHECK(expires_at_us >= last_success_us))"
+                        "CREATE INDEX IF NOT EXISTS messages_by_author_time "
+                        "ON messages(guild_id, channel_id, author_id, created_at_us, message_id)"
                     )
-                    connection.execute(
-                        "DELETE FROM idiom_cooldowns WHERE NOT EXISTS (SELECT 1 FROM watched_channels w "
-                        "WHERE w.guild_id=idiom_cooldowns.guild_id "
-                        "AND w.channel_id=idiom_cooldowns.channel_id)"
-                    )
+                    # The summary table was introduced in schema 5. Per-command additions
+                    # are backward-compatible and contain no member or message data.
+                    for table in COOLDOWN_TABLES[1:]:
+                        connection.execute(
+                            f"CREATE TABLE IF NOT EXISTS {table} ("
+                            "guild_id INTEGER NOT NULL CHECK(guild_id > 0), "
+                            "channel_id INTEGER NOT NULL CHECK(channel_id > 0), "
+                            "last_success_us INTEGER NOT NULL, "
+                            "expires_at_us INTEGER NOT NULL, "
+                            "PRIMARY KEY(guild_id, channel_id), "
+                            "CHECK(expires_at_us >= last_success_us))"
+                        )
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM watched_channels w "
+                            f"WHERE w.guild_id={table}.guild_id AND w.channel_id={table}.channel_id)"
+                        )
                     # 1.3.1 `/속도 설정`: a row means the server turned the fast tier on.
                     connection.execute(
                         "CREATE TABLE IF NOT EXISTS guild_fast_mode ("
@@ -499,14 +506,11 @@ class SQLiteWatchStore:
                         "DELETE FROM recent_ratings WHERE guild_id=? AND channel_id=?",
                         (guild_id, removed_id),
                     )
-                    connection.execute(
-                        "DELETE FROM summary_cooldowns WHERE guild_id=? AND channel_id=?",
-                        (guild_id, removed_id),
-                    )
-                    connection.execute(
-                        "DELETE FROM idiom_cooldowns WHERE guild_id=? AND channel_id=?",
-                        (guild_id, removed_id),
-                    )
+                    for table in COOLDOWN_TABLES:
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE guild_id=? AND channel_id=?",
+                            (guild_id, removed_id),
+                        )
                     connection.execute(
                         "DELETE FROM messages WHERE guild_id=? AND channel_id=?",
                         (guild_id, removed_id),
@@ -559,14 +563,11 @@ class SQLiteWatchStore:
                         "DELETE FROM recent_ratings WHERE guild_id=? AND channel_id=?",
                         (guild_id, channel_id),
                     )
-                    connection.execute(
-                        "DELETE FROM summary_cooldowns WHERE guild_id=? AND channel_id=?",
-                        (guild_id, channel_id),
-                    )
-                    connection.execute(
-                        "DELETE FROM idiom_cooldowns WHERE guild_id=? AND channel_id=?",
-                        (guild_id, channel_id),
-                    )
+                    for table in COOLDOWN_TABLES:
+                        connection.execute(
+                            f"DELETE FROM {table} WHERE guild_id=? AND channel_id=?",
+                            (guild_id, channel_id),
+                        )
                     connection.execute(
                         "DELETE FROM messages WHERE guild_id=? AND channel_id=?",
                         (guild_id, channel_id),
@@ -593,8 +594,8 @@ class SQLiteWatchStore:
                 connection.execute("DELETE FROM messages WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM coverage WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM coverage_recheck WHERE guild_id=?", (guild_id,))
-                connection.execute("DELETE FROM summary_cooldowns WHERE guild_id=?", (guild_id,))
-                connection.execute("DELETE FROM idiom_cooldowns WHERE guild_id=?", (guild_id,))
+                for table in COOLDOWN_TABLES:
+                    connection.execute(f"DELETE FROM {table} WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM deleted_messages WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM backfill_state WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM backfill_progress WHERE guild_id=?", (guild_id,))

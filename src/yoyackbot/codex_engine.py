@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
+from yoyackbot import speech_style
 from yoyackbot.codex import (
     SUMMARY_EFFORT,
     TERRA_MODEL,
@@ -72,7 +73,9 @@ HIGH_EFFORT_CALLS = frozenset({"notices"})
 # 1.4.4c user decision: the diet review and the weekly advice (GPT-6.1 Terra) always run at medium,
 # whatever the configured effort.
 MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week"})
-SUMMARY_GENERATION_CALLS = frozenset({"summary", "summary_retry", "candidates", "candidates_retry"})
+GENERATION_CALLS = frozenset({
+    "summary", "summary_retry", "candidates", "candidates_retry", "style", "style_retry",
+})
 # Only the body grows with the requested density. Each attempt gets its own CLI timeout.
 BODY_TIMEOUT_MULTIPLIER = {
     SummaryMode.SHORT: 1,
@@ -338,6 +341,29 @@ class CodexSummaryEngine:
                 InputWorkspace.create(root, data, inline=True), with_data(prompt, data),
             )
 
+    async def analyze_style(
+        self, messages: Sequence[MessageRecord], *, tone: str | None, display_name: str,
+        fast: bool = False,
+    ) -> str:
+        """Analyze one speaker with Terra. Retry a malformed report once, never switch models."""
+        data, clipped = await asyncio.to_thread(
+            speech_style.serialize, messages, self.settings.max_input_bytes,
+        )
+        root = self.settings.input_directory.absolute()
+        async with self._slots, fast_tier(fast):
+            for retry in (False, True):
+                answer = await self._execute(
+                    "style_retry" if retry else "style",
+                    InputWorkspace.create(root, data, inline=True),
+                    with_data(speech_style.prompt(tone, retry=retry), data), model=TERRA_MODEL,
+                )
+                report = await asyncio.to_thread(
+                    speech_style.render, answer, messages, display_name, clipped=clipped,
+                )
+                if report is not None:
+                    return report
+        raise CodexRunError(CodexFailure.OUTPUT_INVALID)
+
     async def diet_review(
         self, prompt: str, data: bytes, photos: Sequence[tuple[bytes, str]], *,
         timeout_seconds: float = 300,
@@ -425,7 +451,7 @@ class CodexSummaryEngine:
         configured = getattr(getattr(self.runner, "contract", None), "reasoning_effort", None)
         effort = (
             "low" if label in LOW_EFFORT_CALLS else "high" if label in HIGH_EFFORT_CALLS
-            else SUMMARY_EFFORT if label in SUMMARY_GENERATION_CALLS
+            else SUMMARY_EFFORT if label in GENERATION_CALLS
             else "medium" if label in MEDIUM_EFFORT_CALLS else configured
         )
         async with codex_call(label, effort), call_effort(effort), call_model(model):

@@ -1,7 +1,4 @@
-"""Persist only successful summary publication times and bounded expiry.
-
-`!!말하자면` keeps its own table (1.3.1) so the two commands never block each other.
-"""
+"""Persist successful publication times and bounded expiry separately for each command."""
 
 import math
 import sqlite3
@@ -9,9 +6,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from yoyackbot.message_store import _datetime, _microseconds
-from yoyackbot.watch_store import SQLiteWatchStore
-
-TABLES = ("summary_cooldowns", "idiom_cooldowns")
+from yoyackbot.watch_store import COOLDOWN_TABLES, SQLiteWatchStore
 
 
 class CooldownStoreError(RuntimeError):
@@ -24,7 +19,7 @@ class SQLiteCooldownStore:
     ) -> None:
         if duration_seconds < 0:
             raise ValueError("Cooldown duration must not be negative")
-        if table not in TABLES:
+        if table not in COOLDOWN_TABLES:
             raise ValueError("Unknown cooldown table")
         SQLiteWatchStore(path)
         self.path = path

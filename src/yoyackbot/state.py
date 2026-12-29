@@ -24,6 +24,7 @@ class CooldownKind(Enum):
 
     SUMMARY = "summary"
     IDIOM = "idiom"
+    STYLE = "style"
 
 
 class AdmissionKind(Enum):
@@ -38,6 +39,7 @@ class ActiveJob:
 
     scope: RangeScope | None
     mode: SummaryMode = SummaryMode.SHORT
+    kind: CooldownKind = CooldownKind.SUMMARY
     announced: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
@@ -52,11 +54,16 @@ class ChannelStates:
     def __init__(
         self, cooldowns: SQLiteCooldownStore | None = None, *,
         idiom_cooldowns: SQLiteCooldownStore | None = None,
+        style_cooldowns: SQLiteCooldownStore | None = None,
         clock: Callable[[], datetime] | None = None,
         monotonic: Callable[[], float] | None = None,
     ) -> None:
         self.cooldowns = cooldowns
-        self._stores = {CooldownKind.SUMMARY: cooldowns, CooldownKind.IDIOM: idiom_cooldowns}
+        self._stores = {
+            CooldownKind.SUMMARY: cooldowns,
+            CooldownKind.IDIOM: idiom_cooldowns,
+            CooldownKind.STYLE: style_cooldowns,
+        }
         self.clock = clock or (lambda: datetime.now(UTC))
         self.monotonic = monotonic or time.monotonic
         self._active: dict[tuple[int, int], ActiveJob] = {}
@@ -81,7 +88,7 @@ class ChannelStates:
             remaining = await self._remaining_locked(key, kind)
             if remaining > 0:
                 return Admission(AdmissionKind.COOLDOWN, remaining)
-            job = ActiveJob(scope, mode)
+            job = ActiveJob(scope, mode, kind)
             self._active[key] = job
             return Admission(AdmissionKind.ACCEPTED, job=job)
 

@@ -142,18 +142,44 @@ class IdiomMetrics:
 
 
 @dataclass
-class SelfRoastMetrics:
-    """`/셀프디스` (1.4.2): counts and fixed categories only, never the words."""
+class AuthorMetrics:
+    """Counts and fixed categories only. Do not log a target, messages or the report."""
 
     request_id: str = field(default_factory=lambda: secrets.token_hex(8))
     started: float = field(default_factory=time.monotonic, repr=False)
     outcome: str = "unknown"
     messages: int = 0
-    calls: int = 0
-    rejected: str = "none"
     speed: str = "standard"
     tone: str = "default"
     model_ms: int = 0
+
+
+class StyleMetrics(AuthorMetrics):
+    def emit(self) -> None:
+        outcomes = {
+            "success", "busy", "cooldown", "empty", "not_ready", "invalidated", "target",
+            "history_error", "model_error", "post_error", "queue_full", "queue_timeout",
+            "queue_closed", "cancelled", "unexpected", "channel_unavailable",
+        }
+        payload = {
+            "event": "style_request",
+            "request_id": self.request_id,
+            "outcome": self.outcome if self.outcome in outcomes else "unexpected",
+            "messages": min(300, max(0, self.messages)),
+            "speed": self.speed if self.speed in {"standard", "fast"} else "standard",
+            "tone": self.tone if self.tone in {"default", "preset", "custom"} else "default",
+            "model_ms": max(0, self.model_ms),
+            "duration_ms": max(0, round((time.monotonic() - self.started) * 1000)),
+        }
+        LOGGER.info("%s", json.dumps(payload, separators=(",", ":"), sort_keys=True))
+
+
+@dataclass
+class SelfRoastMetrics(AuthorMetrics):
+    """`/셀프디스` also records which output check triggered a retry."""
+
+    calls: int = 0
+    rejected: str = "none"
 
     def emit(self) -> None:
         outcomes = {
