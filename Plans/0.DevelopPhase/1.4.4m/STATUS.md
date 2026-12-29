@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4m-P1](01-live-recovery.md) | 재연결 시 새 메시지만 복구 | IN_PROGRESS | 진행 중 |
+| [1.4.4m-P1](01-live-recovery.md) | 재연결 시 새 메시지만 복구 | PUSH_PENDING | [검증 자료](../evidence/1.4.4m-P1.md) |
