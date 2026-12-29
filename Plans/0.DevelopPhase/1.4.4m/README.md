@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-live-recovery.md) | 새 메시지 복구, 실시간 수정·삭제 처리, 검증과 배포 | PUSH_PENDING |
+| [P1](01-live-recovery.md) | 새 메시지 복구, 실시간 수정·삭제 처리, 검증과 배포 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
