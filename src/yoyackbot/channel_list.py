@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -10,6 +9,7 @@ import discord
 
 from yoyackbot.channel_config import WatchStore
 from yoyackbot.notices import localize
+from yoyackbot.output import escape_markdown as escape_name
 
 LOGGER = logging.getLogger(__name__)
 LIST_HEADER = "📡👀 지금 본인이 보고 있는 채널을 알려주겠소"
@@ -18,12 +18,6 @@ EMPTY_NOTICE = "🫥 지금 보고 있는 채널이 없소. `/채널 설정`으�
 DM_DELIVERED_NOTICE = "📨 목록을 개인 메시지로 전달했소."
 DM_FAILED_NOTICE = "📭 목록을 개인 메시지로 전달하지 못했소. DM 수신 설정을 확인하시오."
 DEFAULT_LIMIT = 1900
-_MARKDOWN = re.compile(r"([\\*_~`|>#\[\]])")
-
-
-def escape_name(name: str) -> str:
-    """Show a channel name literally; mentions are already disabled on every send."""
-    return _MARKDOWN.sub(r"\\\1", name)
 
 
 def _order(channel: discord.TextChannel) -> tuple[int, int, int]:

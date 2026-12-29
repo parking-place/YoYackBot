@@ -523,8 +523,7 @@ class SQLiteMessageStore:
         self, guild_id: int, channel_id: int, author_id: int, start: datetime, end: datetime,
         limit: int,
     ) -> Sequence[MessageRecord]:
-        """1.4.2 `/셀프디스`: one person's latest messages here, oldest first; bot commands and
-        empty bodies are left out."""
+        """Latest messages by one author here, oldest first, excluding commands and blank text."""
         if limit < 1:
             raise ValueError("limit must be positive")
         start_us = max(_microseconds(start), self._cutoff_us())
@@ -534,7 +533,7 @@ class SQLiteMessageStore:
         rows = self._read(
             _SELECT_WITH_REPLY
             + "WHERE m.guild_id=? AND m.channel_id=? AND m.author_id=? AND m.created_at_us>=? "
-            "AND m.created_at_us<? AND trim(m.content)!='' "
+            "AND m.created_at_us<? AND trim(m.content, ' ' || char(9) || char(10) || char(13))!='' "
             "AND substr(ltrim(m.content, ' ' || char(9) || char(10) || char(13)), 1, 2)!='!!' "
             "ORDER BY m.created_at_us DESC, m.message_id DESC LIMIT ?",
             (guild_id, channel_id, author_id, start_us, end_us, limit),

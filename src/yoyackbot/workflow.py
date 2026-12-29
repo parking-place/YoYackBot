@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 
 import discord
 
-from yoyackbot import idiom, self_roast, timing
+from yoyackbot import idiom, self_roast, speech_style, timing
 from yoyackbot.backfill import NOT_READY_NOTICE, SQLiteBackfillStore
 from yoyackbot.cache_collector import BackfillNotReady, CacheCollectionOutcome, CacheOnlyCollector
 from yoyackbot.channel_config import valid_channel
@@ -19,7 +19,7 @@ from yoyackbot.codex_engine import CodexSummaryEngine
 from yoyackbot.codex_runner import CodexRunError
 from yoyackbot.collection import EMPTY_NOTICE, CollectionOutcome, CollectionUnavailable
 from yoyackbot.config import Settings
-from yoyackbot.cooldown import SQLiteCooldownStore, cooldown_notice
+from yoyackbot.cooldown import CooldownStoreError, SQLiteCooldownStore, cooldown_notice
 from yoyackbot.count_collection import CountError
 from yoyackbot.domain import (
     MessageRecord,
@@ -36,13 +36,20 @@ from yoyackbot.input_files import ConversationTooLarge, InputFileError
 from yoyackbot.job_queue import QueueClosed, QueueFull, QueueWaitExpired, SummaryJobQueue
 from yoyackbot.long_range import LongRangeError
 from yoyackbot.message_store import MessageStoreError, SQLiteMessageStore
-from yoyackbot.ops import IdiomMetrics, RequestMetrics, SelfRoastMetrics
+from yoyackbot.notices import CATALOG
+from yoyackbot.ops import (
+    AuthorMetrics,
+    IdiomMetrics,
+    RequestMetrics,
+    SelfRoastMetrics,
+    StyleMetrics,
+)
 from yoyackbot.publisher import DiscordSummaryPublisher, PartialPublicationError
 from yoyackbot.range_collection import CollectionError
 from yoyackbot.rating_pool import SQLiteRecentRatings
 from yoyackbot.scope import busy_notice, shortened_notice, start_notice
 from yoyackbot.speed import SQLiteSpeedStore
-from yoyackbot.state import AdmissionKind, ChannelStates, CooldownKind
+from yoyackbot.state import ActiveJob, AdmissionKind, ChannelStates, CooldownKind
 from yoyackbot.summary_window import SUMMARY_RANGE_LABEL, SummaryInput
 from yoyackbot.tone import SQLiteToneStore
 from yoyackbot.tone_presets import find_preset
@@ -61,6 +68,17 @@ INPUT_TOO_LARGE_NOTICE = "📚 요약할 대화가 너무 많소. 기간이나 �
 
 class JobInvalidated(RuntimeError):
     """The watched-channel lease or Discord permission changed during a job."""
+
+
+def _busy_message(job: ActiveJob | None) -> str:
+    if job is not None:
+        if job.kind is CooldownKind.STYLE:
+            return CATALOG["style.busy"].text
+        if job.kind is CooldownKind.IDIOM:
+            return idiom.BUSY_NOTICE
+        if job.scope is not None:
+            return busy_notice(job.scope, job.mode)
+    return BUSY_NOTICE
 
 
 @dataclass
@@ -305,6 +323,143 @@ class SummaryWorkflow:
             if not completed:
                 await self.states.finish(guild_id, channel_id)
 
+    async def run_style(
+        self, channel: discord.TextChannel, lease: ChannelLease,
+        send_notice: Callable[[str], Awaitable[None]], *, target: discord.Member,
+        accepted_at: datetime,
+    ) -> str:
+        """Reserve the same channel slot as summaries, with a separate success cooldown."""
+        metrics = StyleMetrics()
+        timeline = timing.claim()
+        task = asyncio.current_task()
+        if task is not None:
+            self._jobs.add(task)
+        guild_id, channel_id = lease.guild_id, lease.channel_id
+        admitted = False
+        failed = CATALOG["style.failed"].text
+        try:
+            if self.closing:
+                raise QueueClosed
+            if (
+                getattr(channel, "type", None) is not discord.ChannelType.text
+                or channel.id != channel_id or channel.guild.id != guild_id
+                or not await self._channel_ready(channel, lease)
+            ):
+                raise JobInvalidated
+            if target.bot or getattr(getattr(target, "guild", None), "id", None) != guild_id:
+                metrics.outcome = "target"
+                await send_notice(CATALOG["style.target"].text)
+                return metrics.outcome
+            admission = await self.states.admit(guild_id, channel_id, kind=CooldownKind.STYLE)
+            if admission.kind is AdmissionKind.BUSY:
+                metrics.outcome = "busy"
+                await send_notice(_busy_message(admission.job))
+                return metrics.outcome
+            if admission.kind is AdmissionKind.COOLDOWN:
+                metrics.outcome = "cooldown"
+                await send_notice(CATALOG["style.cooldown"].text.format(
+                    seconds=admission.remaining_seconds,
+                ))
+                return metrics.outcome
+            admitted = True
+            timing.mark("admitted")
+            # Analysis has no public start notice. Concurrent summaries can reply now.
+            if admission.job is not None:
+                admission.job.announced.set()
+            report = await self._analyze_style(channel, lease, target, accepted_at, metrics)
+            if report is None:
+                metrics.outcome = "empty"
+                await send_notice(CATALOG["style.empty"].text)
+                return metrics.outcome
+            try:
+                await channel.send(report, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.DiscordException, OSError):
+                metrics.outcome = "post_error"
+                await send_notice(failed)
+                return metrics.outcome
+            timing.mark("posted")
+            metrics.outcome = "success"
+            try:
+                await self.states.finish_success(
+                    guild_id, channel_id, self.collector.clock(), CooldownKind.STYLE,
+                )
+                admitted = False
+            except CooldownStoreError:
+                # The channel already received the report. Do not announce a failure.
+                LOGGER.warning("style_cooldown_write_failed")
+        except JobInvalidated:
+            metrics.outcome = "invalidated"
+            await send_notice(CATALOG["style.invalidated"].text)
+        except BackfillNotReady as exc:
+            metrics.outcome = "not_ready"
+            await send_notice(exc.notice or NOT_READY_NOTICE)
+        except (CollectionUnavailable, MessageStoreError, LongRangeError, CooldownStoreError):
+            metrics.outcome = "history_error"
+            await send_notice(failed)
+        except (CodexRunError, InputFileError, ValueError):
+            metrics.outcome = "model_error"
+            await send_notice(failed)
+        except (QueueFull, QueueWaitExpired, QueueClosed) as exc:
+            metrics.outcome = {QueueFull: "queue_full", QueueWaitExpired: "queue_timeout",
+                               QueueClosed: "queue_closed"}[type(exc)]
+            await send_notice(QUEUE_CLOSED_NOTICE if self.closing else QUEUE_FULL_NOTICE)
+        except asyncio.CancelledError:
+            metrics.outcome = "cancelled"
+            raise
+        except Exception:  # noqa: BLE001
+            metrics.outcome = "unexpected"
+            LOGGER.warning("style_job_failed")
+            await send_notice(failed)
+        finally:
+            if admitted:
+                await self.states.finish(guild_id, channel_id)
+            metrics.emit()
+            timeline.emit("style", metrics.request_id, metrics.outcome)
+            if task is not None:
+                self._jobs.discard(task)
+        return metrics.outcome
+
+    async def _analyze_style(
+        self, channel: discord.TextChannel, lease: ChannelLease, target: discord.Member,
+        accepted_at: datetime, metrics: StyleMetrics,
+    ) -> str | None:
+        guild_id, channel_id = lease.guild_id, lease.channel_id
+        if self.readiness is not None and not await self.readiness(guild_id, channel_id):
+            raise BackfillNotReady("Cache or Gateway is not ready")
+        generation = await self.collector.generation(guild_id, channel_id)
+        if generation is None:
+            raise BackfillNotReady("Cache is not ready")
+        messages = tuple(await asyncio.to_thread(
+            self.collector.messages.by_author, guild_id, channel_id, target.id,
+            self.collector.cutoff(), accepted_at, speech_style.RECENT_LIMIT,
+        ))
+        metrics.messages = len(messages)
+        timing.mark("collected")
+
+        async def can_continue() -> bool:
+            if not await self._channel_ready(channel, lease):
+                return False
+            if self.readiness is not None and not await self.readiness(guild_id, channel_id):
+                raise BackfillNotReady("Cache or Gateway is no longer ready")
+            await self.collector.validate_selection(guild_id, channel_id, generation, messages)
+            return True
+
+        if not await can_continue():
+            raise JobInvalidated
+        if not messages:
+            return None
+        fast = await self._fast(guild_id, metrics)
+        tone = await self._author_tone(guild_id, metrics)
+        report = await self._guarded_model(
+            lambda: self.engine.analyze_style(
+                messages, tone=tone, display_name=target.display_name, fast=fast,
+            ),
+            guild_id=guild_id, size=len(messages), metrics=metrics, can_continue=can_continue,
+        )
+        if not await can_continue():
+            raise JobInvalidated
+        return report
+
     async def run_self_roast(
         self, guild_id: int, channel: discord.TextChannel, user_id: int, lease: ChannelLease,
         send_notice: Callable[[str], Awaitable[None]], *, accepted_at: datetime,
@@ -384,7 +539,7 @@ class SummaryWorkflow:
                 await send_notice(self_roast.TOO_FEW)
                 return
             fast = await self._fast(guild_id, metrics)
-            tone = await self._roast_tone(guild_id, metrics)
+            tone = await self._author_tone(guild_id, metrics)
             text = None
             for retry in (False, True):
                 metrics.calls += 1
@@ -442,7 +597,7 @@ class SummaryWorkflow:
             if not posted:
                 self._roasted.pop(key, None)  # only a posted jab starts the cooldown
 
-    async def _roast_tone(self, guild_id: int, metrics: SelfRoastMetrics) -> str | None:
+    async def _author_tone(self, guild_id: int, metrics: AuthorMetrics) -> str | None:
         tone = None
         if self.tones is not None:
             try:
@@ -454,7 +609,7 @@ class SummaryWorkflow:
 
     async def _guarded_model[T](
         self, call: Callable[[], Awaitable[T]], *, guild_id: int, size: int,
-        metrics: IdiomMetrics | SelfRoastMetrics, can_continue: Callable[[], Awaitable[bool]],
+        metrics: IdiomMetrics | AuthorMetrics, can_continue: Callable[[], Awaitable[bool]],
     ) -> T:
         """The shared queue slot, then the model call cancelled if the channel stops being valid."""
         async def guarded() -> T:
@@ -483,7 +638,7 @@ class SummaryWorkflow:
             return await guarded()
 
     async def _fast(
-        self, guild_id: int, metrics: RequestMetrics | IdiomMetrics | SelfRoastMetrics,
+        self, guild_id: int, metrics: RequestMetrics | IdiomMetrics | AuthorMetrics,
     ) -> bool:
         """`/속도 설정` for this server; an unreadable store means the standard tier."""
         fast = False
@@ -575,10 +730,7 @@ class SummaryWorkflow:
                 if await self.states.active(guild_id, channel_id) is not job:
                     continue
             metrics.outcome = "busy"
-            await send_notice(
-                busy_notice(job.scope, job.mode) if job is not None and job.scope is not None
-                else BUSY_NOTICE
-            )
+            await send_notice(_busy_message(job))
             return
         if admission.kind is AdmissionKind.COOLDOWN:
             metrics.outcome = "cooldown"
@@ -802,6 +954,9 @@ def build_workflow(
         ), idiom_cooldowns=SQLiteCooldownStore(
             settings.database_path, duration_seconds=settings.success_cooldown_seconds,
             table="idiom_cooldowns",
+        ), style_cooldowns=SQLiteCooldownStore(
+            settings.database_path, duration_seconds=settings.success_cooldown_seconds,
+            table="style_cooldowns",
         ), clock=collector.clock),
         SummaryJobQueue(
             concurrency=settings.codex_concurrency, capacity=settings.queue_capacity,

@@ -85,6 +85,7 @@ from yoyackbot.reply_refs import reply_target
 from yoyackbot.role_config import install_role_commands
 from yoyackbot.scope import RangeScope, describe_range
 from yoyackbot.self_roast import install_self_roast_command
+from yoyackbot.speech_style import install_style_command
 from yoyackbot.speed import SQLiteSpeedStore
 from yoyackbot.speed_config import install_speed_command
 from yoyackbot.status_report import StatusReport, collect_status, status_message
@@ -257,7 +258,8 @@ class YoYackClient(discord.Client):
         install_role_commands(self.tree, self.manager_roles)
         install_help_command(self.tree, settings)
         install_idiom_command(self.tree, self._on_idiom_slash)
-        install_self_roast_command(self.tree, self._on_self_roast)
+        install_self_roast_command(self.tree, self._on_author_request)
+        install_style_command(self.tree, self._on_author_request)
         if settings is not None and isinstance(self.watch_store, SQLiteWatchStore):
             self.notices = SQLiteNoticeStore(settings.database_path)
             install_tone_command(
@@ -1307,22 +1309,26 @@ class YoYackClient(discord.Client):
         elif not noticed:
             await send(idiom.FAILED_NOTICE)
 
-    async def _on_self_roast(self, interaction: discord.Interaction) -> None:
-        """`/셀프디스` (1.4.2): like `/말하자면`, only the caller sees the command and any notice;
-        the jab is a plain channel message."""
+    async def _on_author_request(
+        self, interaction: discord.Interaction, target: discord.Member | None = None,
+    ) -> None:
+        """Share the watched-channel gate for /셀프디스 and /말투분석. Only results are public."""
         accepted_at = self.clock()
         await interaction.response.defer(ephemeral=True, thinking=True)
-        noticed: list[str] = []
+        noticed = False
         guild, channel = interaction.guild, interaction.channel
+        failed = self_roast.FAILED if target is None else CATALOG["style.failed"].text
 
         async def send(notice: str) -> None:
-            noticed.append(notice)
+            nonlocal noticed
+            noticed = True
             try:
                 await interaction.edit_original_response(
                     content=localize(getattr(guild, "id", None), notice),
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
             except discord.HTTPException:
-                LOGGER.warning("self_roast_notice_failed")
+                LOGGER.warning("author_request_notice_failed")
 
         if guild is None or channel is None:
             await send(self_roast.UNWATCHED)
@@ -1344,7 +1350,7 @@ class YoYackClient(discord.Client):
                     )
                 except CodexContractError:
                     LOGGER.warning("summary_workflow_unavailable type=CodexContractError")
-                    await send(self_roast.FAILED)
+                    await send(failed)
                     return
             if self.backfill_store is not None:
                 try:
@@ -1358,13 +1364,18 @@ class YoYackClient(discord.Client):
                 if not self.cache_available() or pending or not summary_ready(backfill):
                     await send(self_roast.NOT_READY)
                     return
-            outcome = await self.summary_workflow.run_self_roast(
-                guild.id, channel, interaction.user.id, lease, send, accepted_at=accepted_at,
-            )
+            if target is None:
+                outcome = await self.summary_workflow.run_self_roast(
+                    guild.id, channel, interaction.user.id, lease, send, accepted_at=accepted_at,
+                )
+            else:
+                outcome = await self.summary_workflow.run_style(
+                    channel, lease, send, target=target, accepted_at=accepted_at,
+                )
 
         await self.watch_gate.request(
             guild.id, channel.id, is_help=False,
-            help_reply=lambda: send(self_roast.FAILED),
+            help_reply=lambda: send(failed),
             unwatched_reply=lambda _notice: send(self_roast.UNWATCHED),
             unavailable_reply=lambda _notice: send(self_roast.UNAVAILABLE),
             summarize=handle,
@@ -1373,9 +1384,9 @@ class YoYackClient(discord.Client):
             try:
                 await interaction.delete_original_response()
             except discord.HTTPException:
-                LOGGER.warning("self_roast_cleanup_failed")
+                LOGGER.warning("author_request_cleanup_failed")
         elif not noticed:
-            await send(self_roast.FAILED)
+            await send(failed)
 
     async def _idiom_request(
         self, guild: discord.Guild, channel: discord.abc.Messageable,

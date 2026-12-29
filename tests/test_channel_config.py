@@ -63,7 +63,7 @@ def test_every_slash_command_of_the_bot_is_visible_and_gated(tmp_path: Path) -> 
             clock=lambda: datetime(2026, 10, 1, 12, tzinfo=UTC),
         )
         try:
-            public = {"도움말", "말하자면", "처형도움", "처형순위", "셀프디스"}  # 1.3.1~1.4.2: open to every member
+            public = {"도움말", "말하자면", "처형도움", "처형순위", "셀프디스", "말투분석"}
             everyone = [c for c in client.tree.get_commands() if c.name in public]
             top = [c for c in client.tree.get_commands() if c.name not in public]
             assert top, "the bot registers slash commands"
@@ -72,7 +72,7 @@ def test_every_slash_command_of_the_bot_is_visible_and_gated(tmp_path: Path) -> 
                 assert command.default_permissions == SLASH_PERMISSIONS, command.name
             leaves = list(walk(top))
             assert leaves and all(getattr(c.callback, "__yoyack_gated__", False) for c in leaves)
-            # 1.3.1: `/도움말` is the one command every member may use (T131-P2-A).
+            # Public commands stay server-only without the bot manager gate.
             assert sorted(c.name for c in everyone) == sorted(public)
             for command in everyone:
                 assert command.guild_only is True and command.default_permissions is None

@@ -308,6 +308,13 @@ _ENTRIES = (
     Notice("self_roast.too_few", "🪞 셀프디스할 만큼 이 채널에서 한 말이 없소. 좀 더 떠들고 오시오. 💬"),
     Notice("self_roast.cooldown", "🧊 셀프디스는 숨 좀 돌리고 하시오. {seconds}초 뒤에 다시 부르시오. ⏰"),
     Notice("self_roast.failed", "🤔 지금은 놀릴 말이 떠오르지 않소. 잠시 뒤 다시 부르시오. 🔁"),
+    # 1.4.4l /말투분석
+    Notice("style.busy", "⏳ 이 채널에서 말투를 분석 중이오. 끝나면 다시 부르시오. 🔬"),
+    Notice("style.cooldown", "🧊 말투분석은 {seconds}초 뒤에 다시 부르시오. ⏰"),
+    Notice("style.target", "👤 이 서버의 봇이 아닌 회원을 선택하시오."),
+    Notice("style.empty", "🍃 이 채널에 그 사람이 쓴 분석용 메시지가 없소."),
+    Notice("style.failed", "🔬 말투를 분석하지 못했소. 잠시 후 다시 시도하시오. 🔁"),
+    Notice("style.invalidated", "🛑 채널 주시나 권한이 바뀌어 말투분석을 멈추었소. 🔒"),
     # 1.4.1 /사면
     Notice("pardon.done", "🕊️ {target}의 처형을 풀었소. 📝 사유: {reason}"),
     Notice("pardon.not_allowed", "🚫 사면은 처형 역할이 있는 사람이나 관리자만 할 수 있소. 🙅"),
