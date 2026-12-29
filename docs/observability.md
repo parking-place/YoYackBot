@@ -6,6 +6,15 @@
 
 서비스가 멈추거나 heartbeat가 30초 넘게 갱신되지 않으면 `process_alive=false`와 `ready=false`로 보고한다. Discord 연결만 끊기면 프로세스는 살아 있어도 `gateway_ready=false`가 된다. DB 잠금/권한·모델 인증 문제가 생기면 `local_ready=false`로 분리한다. `health` 종료 코드는 준비되면 0, 그렇지 않으면 2다. heartbeat 파일은 요청 입력 경로의 `gateway-health.json`이며 0600 권한으로 원자적으로 교체한다.
 
+## 재시작과 재연결 후 수집
+
+1.4.4m부터 재시작·새 세션 연결(`READY`)·기존 세션 재개(`RESUMED`) 때는 놓친 새 메시지만 채운다. `health`가 정상이더라도 채널별 수집은 진행 중일 수 있다. `!!요약좀 상태`의 수집 단계와 마지막 진척을 확인한다. 처리한 쪽 수는 이번 수집의 진행량이고 저장 건수는 채널에 보관 중인 메시지 전체다.
+
+- `backfill_gap_scheduled`의 `mode=arrivals`는 새 메시지 수집을 예약했다는 뜻이다. `count`는 채널 수다. `boundary=disconnect`는 단절 시각, `boundary=checkpoint`는 채널별로 저장된 마지막 정상 수집 시각을 기준으로 삼는다. 기준보다 60초 앞에서부터 보관 기한 안의 메시지를 읽는다. 이 60초는 수집 구간을 겹치는 여유 시간이다.
+- 연결과 저장이 정상일 때 약 30초마다 준비된 채널의 `backfill_state.verified_us` 갱신을 시도한다. `gateway_checkpoint_failed`가 반복되면 DB 쓰기 상태를 확인한다. `backfill_gap_schedule_failed`는 복구 예약 실패를 뜻한다. 첫 주시나 수집 기준이 없는 채널은 보관 기간까지 읽을 수 있다. 미완료 수집은 저장된 위치에서 이어 간다.
+- 기존 메시지는 실시간으로 받은 수정·삭제에만 반응한다. 재연결 시 다시 전달된 수정·삭제 이벤트를 적용하지 않고 유휴 시간에 과거 기록을 대조하지 않는다. 단절 중 바뀌거나 지워진 글은 보관 기한까지 이전 내용이 남을 수 있다.
+- 실시간 수정 내용을 확정할 수 없으면 해당 메시지만 조회한다. `edit_checks`에서 `retry`는 단건 재시도, `exhausted`는 재시도 소진, `permission`은 접근 불가, `overflow`는 대기 한도 초과를 뜻한다. 확인에 실패하면 마지막으로 확인한 내용을 유지한다. 이전 연결에서 끝내지 못한 수정 확인은 다음 연결로 넘기지 않는다.
+
 ## 요청 로그
 
 `summary_request`는 한 요청의 마지막에 구조화 JSON 한 줄로 기록한다. 필드는 무작위 `request_id`, `kind`, `selected_count`, `cache_count`, `history_count`, `history_pages`, `cache_fallback`, `duration_ms`, `model_result`, `post_result`, `outcome`, `error_kind`다. 1.0.0b-1부터 정상 요약은 DB만 읽으므로 `cache_count`는 최종 선택 건수이고 `history_count`·`history_pages`는 0, `cache_fallback`은 거짓이다. 첫 수집·연결 복구의 History 조회는 요약 요청과 별도로 진행한다. `not_ready`·`queue_timeout`·모델·게시 실패 등을 구분한다. 필드는 고정된 분류 또는 숫자만 허용하며 Guild/채널/사용자 ID, 원문, 요약문, 모델 출력, 토큰, 환경 전체, 예외 문자열은 기록하지 않는다.

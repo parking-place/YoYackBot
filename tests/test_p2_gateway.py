@@ -40,7 +40,7 @@ def test_failed_gap_reservation_blocks_cache_until_worker_retry(caplog) -> None:
                 raise BackfillError("private failure detail")
             return 1
 
-        client.backfill_store = SimpleNamespace(schedule_ready_recheck=schedule)
+        client.backfill_store = SimpleNamespace(schedule_resume=schedule)
         client._resume_accessible_backfills = AsyncMock()
         try:
             await client.on_disconnect()
@@ -82,7 +82,7 @@ def test_new_disconnect_while_reserving_does_not_clear_the_new_gap() -> None:
             asyncio.run_coroutine_threadsafe(client.on_disconnect(), loop).result(timeout=2)
             return 1
 
-        client.backfill_store = SimpleNamespace(schedule_ready_recheck=schedule)
+        client.backfill_store = SimpleNamespace(schedule_resume=schedule)
         client._resume_accessible_backfills = AsyncMock()
         try:
             await client.on_disconnect()

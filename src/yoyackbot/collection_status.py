@@ -26,11 +26,11 @@ class CollectionStage(Enum):
 
 STAGE_TEXT = {
     CollectionStage.INITIAL: "📥 처음 수집하는 중이오.",
-    CollectionStage.RECHECK: "🔄 연결이 끊긴 사이의 대화와 수정·삭제를 대조하는 중이오.",
+    CollectionStage.RECHECK: "🔄 연결이 끊긴 동안 새로 올라온 메시지를 수집 중이오.",
     CollectionStage.RETRY: "⏳ 잠시 막혀 다시 시도하려고 기다리는 중이오.",
     CollectionStage.BLOCKED: "🚫 수집이 막혔소.",
     CollectionStage.NOTICE: "📣 수집은 끝났고 준비 안내를 올리려는 중이오.",
-    CollectionStage.GAP: "🔌 연결이 끊겼던 구간을 점검하려고 기다리는 중이오.",
+    CollectionStage.GAP: "🔌 놓친 새 메시지를 수집하려고 기다리는 중이오.",
     CollectionStage.READY: "✅ 요약할 수 있소.",
     CollectionStage.UNKNOWN: "❔ 수집 형편을 " + UNKNOWN,
 }
@@ -89,13 +89,8 @@ def _after(then: datetime, now: datetime) -> str:
 
 
 def _stage_text(stage: CollectionStage, progress: CollectionProgress | None) -> str:
-    if progress is not None:
-        if stage is CollectionStage.RECHECK and progress.recheck_reason in (
-            "unknown_edit_timestamp", "edit_fallback",
-        ):
-            return "✏️ 메시지 수정 여부를 확인하려고 저장 기간 전체를 대조하는 중이오."
-        if stage is CollectionStage.READY and progress.pending_edits:
-            return "✅ 수정 확인 중인 메시지가 없는 범위는 요약할 수 있소."
+    if stage is CollectionStage.READY and progress is not None and progress.pending_edits:
+        return "✅ 수정 확인 중인 메시지가 없는 범위는 요약할 수 있소."
     return STAGE_TEXT[stage]
 
 

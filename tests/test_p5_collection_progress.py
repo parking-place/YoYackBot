@@ -35,7 +35,11 @@ from yoyackbot.config import Settings
 from yoyackbot.discord import YoYackClient
 from yoyackbot.domain import MessageRecord
 from yoyackbot.message_store import SQLiteMessageStore
+from yoyackbot.notice_writer import SQLiteNoticeStore
+from yoyackbot.notices import CATALOG, render
 from yoyackbot.settings_backup import backup_settings
+from yoyackbot.tone import SQLiteToneStore
+from yoyackbot.tone_presets import BY_KEY, PRESETS, preset_notices
 from yoyackbot.watch_store import SQLiteWatchStore
 
 NOW = datetime(2026, 10, 2, 12, tzinfo=UTC)
@@ -103,7 +107,7 @@ def sql(context, statement: str, *args) -> None:
 
 # T120-P5-B ------------------------------------------------------------------------------
 
-def test_pages_count_only_committed_pages_of_the_current_run(tmp_path) -> None:
+def test_pages_count_only_committed_pages_of_the_current_run(tmp_path, monkeypatch) -> None:
     context = setup(tmp_path)
     first = snapshot(context)
     assert (first.pages, first.last_progress, first.stored_messages) == (0, None, 0)
@@ -132,13 +136,10 @@ def test_pages_count_only_committed_pages_of_the_current_run(tmp_path) -> None:
     def broken(*_args, **_kwargs):
         raise sqlite3.OperationalError("synthetic disk failure")
 
-    original = SQLiteMessageStore._reconcile_page
-    SQLiteMessageStore._reconcile_page = staticmethod(broken)
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(SQLiteMessageStore, "_upsert", staticmethod(broken))
         with pytest.raises(BackfillError):
             step(context)
-    finally:
-        SQLiteMessageStore._reconcile_page = original
     assert context.store.get(1, 99) == before and snapshot(context).pages == 2
 
     # A live message changes the stored count, not the page count.
@@ -163,10 +164,10 @@ def test_new_gap_run_restarts_the_count_and_old_tokens_never_count(tmp_path) -> 
     context.now[0] += timedelta(minutes=5)
     context.store.schedule_ready_recheck(end=context.now[0], start=context.now[0] - timedelta(minutes=5))
     gap = snapshot(context)
-    assert finished and gap.pages == 0 and gap.recheck_pending and gap.state.phase == "history"
+    assert finished and gap.pages == 0 and gap.recheck_pending and gap.state.phase == "overlap"
     with sqlite3.connect(context.path) as connection:
         assert connection.execute("SELECT kind FROM backfill_progress WHERE channel_id=99").fetchone() == (
-            "recheck",
+            "resume",
         )
     old = context.store.get(1, 99)
     context.watches.replace(1, frozenset({98}))
@@ -213,7 +214,8 @@ def test_every_stage_matches_whether_a_summary_may_run(tmp_path) -> None:
     sql(context, "UPDATE backfill_state SET ready_notice_id=5 WHERE channel_id=99")
     assert stage_of(context) is CollectionStage.READY
     assert stage_of(context, cache_available=False) is CollectionStage.GAP
-    context.messages.mark_all_watched_recheck(NOW - timedelta(hours=1), NOW, reason="synthetic")
+    context.now[0] += timedelta(minutes=1)
+    context.store.schedule_ready_recheck(end=context.now[0], start=NOW)
     assert stage_of(context) is CollectionStage.RECHECK
     for stage in CollectionStage:
         assert STAGE_TEXT[stage]
@@ -228,6 +230,45 @@ def test_stopped_worker_is_never_shown_as_collecting(tmp_path) -> None:
         assert (WORKER_STOPPED in not_ready_detail(
             snapshot(context), now=NOW, cache_available=True, worker=worker,
         )) is warned
+
+
+def test_gap_status_and_wait_notice_only_describe_new_messages(tmp_path) -> None:
+    context = setup(tmp_path)
+    while context.store.get(1, 99).phase != "ready":
+        step(context)
+    sql(context, "UPDATE backfill_state SET ready_notice_id=5 WHERE channel_id=99")
+    context.now[0] += timedelta(minutes=2)
+    for key in ("collect.await_catch_up", "collect.catch_up"):
+        if key == "collect.catch_up":
+            context.store.schedule_ready_recheck(end=context.now[0], start=NOW)
+        progress = snapshot(context)
+        status = collection_lines(progress, now=context.now[0], cache_available=False, worker="running")
+        detail = not_ready_detail(progress, now=context.now[0], cache_available=False, worker="running")
+        assert CATALOG[key].text in status[0] and detail.startswith(CATALOG[key].text)
+        for preset in PRESETS:
+            table = preset_notices(preset.key)
+            assert table[key] in render(status[0], table)
+            assert render(detail, table).startswith(table[key])
+            assert "새" in table[key] and "대조" not in table[key]
+
+
+def test_saved_reconciliation_notices_are_ignored_until_replaced(tmp_path) -> None:
+    path = setup(tmp_path).path
+    tones, notices = SQLiteToneStore(path), SQLiteNoticeStore(path)
+    tone = BY_KEY["marine"].tone
+    version = tones.save(1, tone, expected_version=0)
+    current = preset_notices("marine")
+    missing = {"collect.catch_up", "collect.await_catch_up"}
+    retained = {key: value for key, value in current.items() if key not in missing}
+    old = retained | {
+        "collect.recheck": "🔄 연결이 끊긴 동안의 대화와 수정·삭제 내용을 대조하고 있습니다!",
+        "collect.gap": "🔌 연결이 끊겼던 구간을 점검하려고 대기하고 있습니다!",
+    }
+    assert notices.replace(1, version, old)
+    assert notices.current()[1] == retained
+    assert notices.pending() == [(1, version, tone, frozenset(retained))]
+    assert notices.replace(1, version, current)
+    assert notices.pending() == [] and notices.current()[1] == current
 
 
 def client_for(context) -> YoYackClient:

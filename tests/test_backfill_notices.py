@@ -16,6 +16,7 @@ from yoyackbot.backfill import (
     BackfillNotifier,
     InitialBackfill,
     SQLiteBackfillStore,
+    summary_ready,
 )
 from yoyackbot.config import Settings
 from yoyackbot.discord import YoYackClient
@@ -181,6 +182,14 @@ def test_ready_notice_does_not_cross_a_recheck_generation(tmp_path) -> None:
         assert not await notifier.ensure(channel, stale_ready, ready=True)
         assert not store.record_notice(stale_ready, ready=True, message_id=999)
         assert channel.sent == []
+        resumed = store.get(1, 99)
+        assert resumed.phase == "overlap" and resumed.first_watch
+        assert await worker.step(channel, resumed)
+        complete = store.get(1, 99)
+        assert complete.ready and not summary_ready(complete)
+        assert await notifier.ensure(channel, complete, ready=True)
+        assert summary_ready(store.get(1, 99))
+        assert [item.content for item in channel.sent] == [READY_NOTICE]
 
     asyncio.run(scenario())
 

@@ -30,7 +30,7 @@ async def watched(tmp_path, monkeypatch, *, ready=True):
         "YOYACK_INPUT_DIRECTORY": str(tmp_path / "input"),
     })
     monkeypatch.setattr(
-        YoYackClient, "_audit_channel",
+        YoYackClient, "_edit_channel",
         lambda self, guild_id, channel_id: channel if (guild_id, channel_id) == (1, 99) else None,
     )
     client = YoYackClient(
@@ -173,18 +173,28 @@ def test_deletion_during_http_fetch_wins_over_late_response(tmp_path, monkeypatc
     asyncio.run(scenario())
 
 
-def test_disconnect_and_newer_edit_supersede_inflight_read(tmp_path, monkeypatch):
+def test_disconnect_discards_inflight_check_and_replayed_edits(tmp_path, monkeypatch):
     async def scenario():
         async with watched(tmp_path, monkeypatch) as (client, clock, original):
             async def delayed(_message_id):
                 await client.on_disconnect()
-                return original
+                response = copy(original)
+                response.content, response.edited_at = "늦은 응답", NOW
+                return response
 
             await client.on_raw_message_edit(event(original, content="불확실한 변경"))
             clock[0] += timedelta(seconds=3)
             original.channel.fetch_message.side_effect = delayed
             assert await client.edit_worker.step()
-            assert pending(client) == 1 and not await client.edit_worker.step()
+            assert not await client.edit_worker.step()
+            await client.on_raw_message_edit(event(
+                original, content="재전송", edited_timestamp=clock[0].isoformat(),
+            ))
+            await client.on_raw_message_delete(event(original))
+            await client.on_resumed()
+            clock[0] += timedelta(seconds=3)
+            assert not pending(client) and not await client.edit_worker.step()
+            assert rows(client)[0].content == original.content
             await client.on_raw_message_edit(event(
                 original, content="확정", edited_timestamp=clock[0].isoformat(),
             ))
@@ -224,9 +234,16 @@ def test_only_unknown_message_confirms_deletion(tmp_path, monkeypatch, caplog, s
             clock[0] += timedelta(seconds=3)
             assert await client.edit_worker.step()
             assert not await client.edit_worker.step()
-            assert pending(client) == (0 if code == 10008 else 1)
+            assert pending(client) == (1 if status == 429 else 0)
+            if status == 429:
+                for wait in (2, 4):
+                    clock[0] += timedelta(seconds=wait)
+                    assert await client.edit_worker.step()
+                assert not pending(client)
+                assert original.channel.fetch_message.await_count == 3
             assert [row.content for row in rows(client)] == ([] if code == 10008 else ["🥳"])
             assert not client.message_store.recheck(1, 99)
+            assert client.backfill_store.get(1, 99).ready
             assert "비공개 오류" not in caplog.text and "미확인 변경" not in caplog.text
 
     asyncio.run(scenario())

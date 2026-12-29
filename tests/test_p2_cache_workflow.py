@@ -115,7 +115,7 @@ def test_build_workflow_rejects_pending_even_when_phase_is_ready(tmp_path, monke
     asyncio.run(scenario())
 
 
-def test_repaired_offline_edit_and_delete_reach_the_actual_runtime_engine(tmp_path, monkeypatch):
+def test_recovery_supplies_original_cached_words_and_new_arrivals_to_engine(tmp_path, monkeypatch):
     async def scenario():
         context = runtime(tmp_path, monkeypatch)
         edited_at = NOW - timedelta(hours=2)
@@ -135,13 +135,18 @@ def test_repaired_offline_edit_and_delete_reach_the_actual_runtime_engine(tmp_pa
             content="수정 후 합성 대화", created_at=edited_at,
             edited_at=NOW - timedelta(minutes=5),
         )
+        arrival_time = NOW - timedelta(minutes=1)
+        arrival = SimpleNamespace(**{
+            **vars(edited_message), "id": discord.utils.time_snowflake(arrival_time) + 3,
+            "created_at": arrival_time, "edited_at": None, "content": "끊긴 사이 새 대화",
+        })
 
         class Source:
             calls = 0
 
             async def fetch_page(self, _channel, *, before, limit, after=None):
                 self.calls += 1
-                return [message for message in (edited_message,)
+                return [message for message in (arrival, edited_message)
                         if (after or 0) < message.id < before][:limit]
 
         backfills = context.workflow.collector.backfills
@@ -157,12 +162,14 @@ def test_repaired_offline_edit_and_delete_reach_the_actual_runtime_engine(tmp_pa
             assert await worker.step(context.channel, state)
         assert await context.workflow.collector.ready(1, 2)
         history_calls = source.calls
-        assert history_calls > 0
+        assert history_calls == 1
         await context.workflow.run(request(), context.channel, context.lease, AsyncMock())
         context.engine.summarize.assert_awaited_once()
         selected = context.engine.summarize.await_args.args[0]
         assert [(message.message_id, message.content) for message in selected] == [
-            (edited_id, "수정 후 합성 대화"),
+            (deleted_id, "오프라인에서 삭제한 합성 대화"),
+            (edited_id, "수정 전 합성 대화"),
+            (arrival.id, arrival.content),
         ]
         context.channel.send.assert_awaited_once()
         assert source.calls == history_calls

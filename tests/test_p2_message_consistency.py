@@ -1,4 +1,4 @@
-"""P2 cache retention, event ordering, and bounded History reconciliation regressions."""
+"""Cache retention, live event ordering, and append-only History regressions."""
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -6,9 +6,11 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 
+from yoyackbot.backfill import BackfillError, SQLiteBackfillStore
 from yoyackbot.domain import CoverageInterval, MessageRecord
 from yoyackbot.message_store import MessageStoreError, SQLiteMessageStore, _microseconds
 from yoyackbot.watch_store import SQLiteWatchStore
@@ -26,7 +28,9 @@ def message(message_id=100, **changes):
 def setup_store(tmp_path, *, retention_days=30, clock=lambda: NOW):
     path = tmp_path / "cache.db"
     watches = SQLiteWatchStore(path)
-    watches.replace(1, frozenset({99}))
+    with patch("yoyackbot.watch_store.time") as watch_clock:
+        watch_clock.time_ns.return_value = _microseconds(NOW) * 1000
+        watches.replace(1, frozenset({99}))
     return SQLiteMessageStore(path, retention_days=retention_days, clock=clock)
 
 
@@ -38,15 +42,15 @@ def rows(store):
         ).fetchall()
 
 
-def reconcile(store, records, boundary, *, lower_id=0, before_id=1000, cutoff=None):
-    with store._connection() as connection, connection:
-        connection.execute("BEGIN IMMEDIATE")
-        return store._reconcile_page(
-            connection, 1, 99, records, lower_id=lower_id, before_id=before_id,
-            start_us=_microseconds(NOW - timedelta(days=30)), end_us=_microseconds(NOW),
-            fetched_after_us=boundary, cached_at=NOW,
-            cutoff_us=_microseconds(cutoff or NOW - timedelta(days=store.retention_days)),
-        )
+def save_history(store, records):
+    """Exercise the same append-only page transaction used by the live worker."""
+    pages = SQLiteBackfillStore(store.path, clock=store.clock, retention_days=store.retention_days)
+    state = pages.get(1, 99)
+    assert state.phase == "history"
+    assert pages.save_page(
+        state, records, next_cursor=min((m.message_id for m in records), default=0),
+        next_phase="history", finished_at=None, cached_at=store.clock(),
+    )
 
 
 @pytest.mark.parametrize("days", [1, 7, 30])
@@ -240,16 +244,19 @@ def test_legacy_recheck_mark_also_invalidates_an_active_generation(tmp_path):
     assert after > before
 
 
-def test_completed_page_repairs_offline_edits_and_complete_empty_page_deletes(tmp_path):
+def test_history_preserves_offline_edits_and_deletions_but_inserts_missing_messages(tmp_path):
     store = setup_store(tmp_path)
     store.upsert(message(), cached_at=NOW)
-    assert reconcile(
-        store, [message(content="오프라인 수정", edited_at=NOW - timedelta(minutes=1))],
-        store.history_boundary(1, 99, at=NOW),
-    ) == 0
-    assert rows(store)[0][1] == "오프라인 수정"
-    assert reconcile(store, [], store.history_boundary(1, 99, at=NOW)) == 1
-    assert rows(store) == []
+    before = rows(store)
+    save_history(store, [
+        message(101, content="새 메시지"),
+        message(content="오프라인 수정", edited_at=NOW - timedelta(minutes=1)),
+    ])
+    assert rows(store)[:1] == before
+    assert rows(store)[1][1] == "새 메시지"
+    after = rows(store)
+    save_history(store, [])
+    assert rows(store) == after
 
 
 @pytest.mark.parametrize("history_contains_live_message", [False, True])
@@ -259,13 +266,12 @@ def test_history_cannot_delete_or_overwrite_live_edits_or_resurrect_tombstones(
     store = setup_store(tmp_path)
     store.upsert(message(100), cached_at=NOW)
     store.upsert(message(101), cached_at=NOW)
-    boundary = store.history_boundary(1, 99, at=NOW)
     assert store.update_content(1, 99, 100, "실시간 최신 본문", edited_at=NOW, cached_at=NOW)
     assert store.delete_many(1, 99, {101}) == 1
     page = [message(101)]
     if history_contains_live_message:
         page.append(message(100))
-    reconcile(store, page, boundary)
+    save_history(store, page)
     assert [(row[0], row[1]) for row in rows(store)] == [(100, "실시간 최신 본문")]
 
 
@@ -278,26 +284,25 @@ def test_observation_watermark_survives_deletion_of_the_latest_row(tmp_path):
     assert store.delete_many(1, 99, {101}) == 1
     assert store.update_content(1, 99, 100, "삭제 뒤 최신 본문", edited_at=NOW, cached_at=NOW)
     assert rows(store)[0][3] >= boundary
-    assert reconcile(store, [], boundary) == 0
+    save_history(store, [])
     assert rows(store)[0][1] == "삭제 뒤 최신 본문"
     with sqlite3.connect(store.path) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 5
         assert connection.execute("SELECT COUNT(*) FROM cache_observation_clock").fetchone()[0] == 1
 
 
-def test_page_snowflake_boundaries_preserve_unread_messages_at_the_same_timestamp(tmp_path):
+def test_history_omissions_at_the_same_timestamp_cannot_remove_a_message(tmp_path):
     store = setup_store(tmp_path)
     for message_id in (200, 201, 202):
         store.upsert(message(message_id), cached_at=NOW)
-    boundary = store.history_boundary(1, 99, at=NOW)
-    assert reconcile(store, [message(202)], boundary, lower_id=202, before_id=203) == 0
+    before = rows(store)
+    save_history(store, [message(202)])
     assert [row[0] for row in rows(store)] == [200, 201, 202]
-    boundary = store.history_boundary(1, 99, at=NOW)
-    assert reconcile(store, [message(200)], boundary, lower_id=200, before_id=202) == 1
-    assert [row[0] for row in rows(store)] == [200, 202]
+    save_history(store, [message(200)])
+    assert rows(store) == before
 
 
-def test_reconciliation_rechecks_retention_when_a_page_arrives(tmp_path):
+def test_append_only_history_rechecks_retention_when_a_page_arrives(tmp_path):
     store = setup_store(tmp_path, retention_days=1)
     cutoff = NOW - timedelta(days=1)
     page = [
@@ -305,14 +310,13 @@ def test_reconciliation_rechecks_retention_when_a_page_arrives(tmp_path):
         message(101, created_at=cutoff),
         message(102, created_at=cutoff + timedelta(microseconds=1)),
     ]
-    reconcile(store, page, store.history_boundary(1, 99, at=NOW), cutoff=cutoff)
+    save_history(store, page)
     assert [row[0] for row in rows(store)] == [101, 102]
 
 
-def test_page_insert_failure_rolls_back_missing_row_deletion_and_observation_clock(tmp_path):
+def test_page_insert_failure_rolls_back_new_rows_and_observation_clock(tmp_path):
     store = setup_store(tmp_path)
     store.upsert(message(100), cached_at=NOW)
-    boundary = store.history_boundary(1, 99, at=NOW)
     original = rows(store)
     with sqlite3.connect(store.path) as connection:
         watermark = connection.execute("SELECT last_us FROM cache_observation_clock").fetchone()
@@ -320,8 +324,8 @@ def test_page_insert_failure_rolls_back_missing_row_deletion_and_observation_clo
             "CREATE TRIGGER fail_page BEFORE INSERT ON messages WHEN NEW.message_id=999 "
             "BEGIN SELECT RAISE(ABORT, 'synthetic page failure'); END"
         )
-    with pytest.raises(sqlite3.IntegrityError, match="synthetic page failure"):
-        reconcile(store, [message(999)], boundary)
+    with pytest.raises(BackfillError):
+        save_history(store, [message(1000), message(999)])
     assert rows(store) == original
     with sqlite3.connect(store.path) as connection:
         assert connection.execute("SELECT last_us FROM cache_observation_clock").fetchone() == watermark

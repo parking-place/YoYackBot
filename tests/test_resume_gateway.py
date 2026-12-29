@@ -2,7 +2,6 @@
 
 import asyncio
 from datetime import timedelta
-from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,54 +33,56 @@ async def connected(tmp_path):
     return client, clock, channel, old
 
 
-def test_resume_waits_for_old_edit_and_delete_replay_then_repairs_only_recent_gap(
-    tmp_path, monkeypatch,
-):
+def test_replay_is_ignored_and_live_events_apply_after_resuming(tmp_path):
     async def scenario():
         client, clock, channel, old = await connected(tmp_path)
         store = client.message_store
-        started = asyncio.Event()
-        release = Event()
-        loop = asyncio.get_running_loop()
-        original = store.update_content
 
-        def slow_edit(*args, **kwargs):
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(5)
-            return original(*args, **kwargs)
+        def rows():
+            return {r.message_id: r.content for r in store.recent(
+                1, 99, NOW - timedelta(days=30), clock[0],
+            )}
 
-        monkeypatch.setattr(store, "update_content", slow_edit)
-        try:
-            edit = asyncio.create_task(client.on_raw_message_edit(SimpleNamespace(
+        async def changes():
+            await client.on_raw_message_edit(SimpleNamespace(
                 guild_id=1, channel_id=99, message_id=old[0].id,
-                data={"content": "replayed", "edited_timestamp": NOW.isoformat()},
-            )))
-            await asyncio.wait_for(started.wait(), 3)
-            deletion = asyncio.create_task(client.on_raw_bulk_message_delete(SimpleNamespace(
-                guild_id=1, channel_id=99, message_ids={m.id for m in old[1:]},
-            )))
-            resumed = asyncio.create_task(client.on_resumed())
-            await asyncio.sleep(0)
-            assert not client.cache_available() and not resumed.done()
-            release.set()
-            await asyncio.gather(edit, deletion, resumed)
+                data={"content": "updated", "edited_timestamp": clock[0].isoformat()},
+            ))
+            cached = message(old[0].created_at, 0, "cached")
+            cached.channel = channel
+            cached.edited_at = clock[0] + timedelta(milliseconds=1)
+            await client.on_message_edit(old[0], cached)
+            await client.on_raw_message_delete(SimpleNamespace(
+                guild_id=1, channel_id=99, message_id=old[1].id,
+            ))
+            await client.on_raw_bulk_message_delete(SimpleNamespace(
+                guild_id=1, channel_id=99, message_ids={old[2].id},
+            ))
+
+        try:
+            original = rows()
+            assert len(original) == 3
+            await changes()
+            assert rows() == original
+            missed = message(NOW + timedelta(milliseconds=500), 4, "new")
+            client.initial_backfill.source = Pages([missed])
+            await client.on_resumed()
             state = client.backfill_store.get(1, 99)
             assert state.phase == "overlap" and not summary_ready(state)
-            await client.initial_backfill.step(channel, state)
-            assert summary_ready(client.backfill_store.get(1, 99))
-            rows = store.recent(1, 99, NOW - timedelta(days=30), clock[0])
-            assert [row.content for row in rows] == ["replayed"]
+            await finish(client.initial_backfill, client.backfill_store, channel)
+            assert rows() == {**original, missed.id: "new"}
+            await changes()
+            assert rows() == {old[0].id: "cached", missed.id: "new"}
         finally:
-            release.set()
             await client.close()
 
     asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("cause", ["long", "backwards", "ready", "nested", "write", "reserve"])
-def test_untrusted_recovery_uses_full_retention(tmp_path, monkeypatch, cause):
+def test_recovery_uses_arrivals_even_after_long_disconnect_or_retry(tmp_path, monkeypatch, cause):
     async def scenario():
-        client, clock, _, old = await connected(tmp_path)
+        client, clock, channel, old = await connected(tmp_path)
         store = client.backfill_store
         try:
             if cause == "long":
@@ -91,6 +92,9 @@ def test_untrusted_recovery_uses_full_retention(tmp_path, monkeypatch, cause):
             elif cause == "nested":
                 await client.on_disconnect()
             elif cause == "write":
+                await client.on_resumed()
+                await finish(client.initial_backfill, store, channel)
+
                 def fail(*args):
                     raise MessageStoreError("synthetic delete error")
 
@@ -98,7 +102,11 @@ def test_untrusted_recovery_uses_full_retention(tmp_path, monkeypatch, cause):
                 await client.on_raw_message_delete(SimpleNamespace(
                     guild_id=1, channel_id=99, message_id=old[0].id,
                 ))
+                assert client._cache_write_failed
+                await client.on_disconnect()
             elif cause == "reserve":
+                schedule = store.schedule_resume
+
                 def fail_reservation(**kwargs):
                     raise BackfillError("synthetic reservation error")
 
@@ -109,10 +117,12 @@ def test_untrusted_recovery_uses_full_retention(tmp_path, monkeypatch, cause):
                 await client.on_resumed()
             if cause == "reserve":
                 assert not client.cache_available()
-                await client._schedule_backfill_gap(client._disconnected_at)
+                monkeypatch.setattr(store, "schedule_resume", schedule)
+                assert await client._schedule_backfill_gap(client._disconnected_at)
             state = store.get(1, 99)
-            assert state.phase == "history" and not summary_ready(state)
-            assert state.cutoff_us == int((clock[0] - timedelta(days=30)).timestamp() * 1e6)
+            assert state.phase == "overlap" and not summary_ready(state)
+            earliest = min(NOW, clock[0]) - timedelta(seconds=60)
+            assert state.overlap_start_us >= int(earliest.timestamp() * 1e6)
         finally:
             await client.close()
 

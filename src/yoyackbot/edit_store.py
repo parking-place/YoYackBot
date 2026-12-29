@@ -1,10 +1,9 @@
-"""Durable, bounded verification of messages with ambiguous Gateway edit times."""
+"""Bounded checks for ambiguous edits received during the current Gateway session."""
 
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 
-from yoyackbot.backfill_state import reset_recheck
 from yoyackbot.domain import MessageRecord
 from yoyackbot.message_store import SQLiteMessageStore, _microseconds, _store_error
 
@@ -31,29 +30,8 @@ class EditCheck:
     attempts: int
 
 
-def _fallback(
-    store: SQLiteMessageStore, db: sqlite3.Connection, guild_id: int, channel_id: int,
-    now: datetime,
-) -> None:
-    """Collapse the queue without ever rewinding an active History or overlap cursor."""
-    key = (guild_id, channel_id)
-    db.execute("DELETE FROM pending_edits WHERE guild_id=? AND channel_id=?", key)
-    state = db.execute(
-        "SELECT phase FROM backfill_state WHERE guild_id=? AND channel_id=?", key,
-    ).fetchone()
-    if state is None or state[0] == "ready":
-        reset_recheck(
-            db, *key, now=now, retention_days=store.retention_days, reason="edit_fallback",
-        )
-    else:
-        db.execute(
-            "INSERT INTO pending_edits (guild_id, channel_id, message_id, due_us, observed_us) "
-            "VALUES (?, ?, 0, 0, ?)", (*key, _microseconds(now)),
-        )
-
-
 def queue_edit(
-    store: SQLiteMessageStore, db: sqlite3.Connection, guild_id: int, channel_id: int,
+    db: sqlite3.Connection, guild_id: int, channel_id: int,
     message_id: int, now: datetime, observed_us: int,
 ) -> str:
     """Called inside the Gateway write. A duplicate cannot push out the first deadline."""
@@ -63,14 +41,12 @@ def queue_edit(
         (observed_us, *key, message_id),
     ).rowcount:
         return "coalesced"
-    count, first = db.execute(
-        "SELECT COUNT(*), MIN(message_id) FROM pending_edits WHERE guild_id=? AND channel_id=?",
+    count, = db.execute(
+        "SELECT COUNT(*) FROM pending_edits WHERE guild_id=? AND channel_id=?",
         key,
     ).fetchone()
-    if first == 0:
-        return "coalesced"
     if count >= MAX_PENDING:
-        _fallback(store, db, *key, now)
+        # Dropping one unconfirmed update must not displace other checks or start History.
         return "overflow"
     db.execute(
         "INSERT INTO pending_edits (guild_id, channel_id, message_id, due_us, observed_us) "
@@ -90,18 +66,10 @@ def next_edit(store: SQLiteMessageStore) -> EditCheck | None:
                 return None
             db.execute("BEGIN IMMEDIATE")
             now = store.clock()
-            marker = db.execute(
-                "SELECT p.guild_id, p.channel_id FROM pending_edits p "
-                "JOIN backfill_state b USING (guild_id, channel_id) "
-                "JOIN watched_channels w USING (guild_id, channel_id) "
-                "WHERE p.message_id=0 AND b.phase='ready' ORDER BY p.observed_us LIMIT 1"
-            ).fetchone()
-            if marker is not None:
-                _fallback(store, db, *marker, now)
             row = db.execute(
                 "SELECT p.guild_id, p.channel_id, p.message_id, b.token, b.started_us, "
                 "m.cached_at_us, p.attempts " + _JOIN +
-                "WHERE p.message_id>0 AND p.due_us<=? AND m.created_at_us>=? "
+                "WHERE p.due_us<=? AND m.created_at_us>=? "
                 "ORDER BY p.due_us, p.observed_us LIMIT 1",
                 (_microseconds(now), store._cutoff_us()),
             ).fetchone()
@@ -160,15 +128,15 @@ def _finish(
                 if (unchanged or newer) and store._upsert(db, record, now, cutoff_us=cutoff):
                     db.execute("DELETE FROM pending_edits WHERE " + _KEY, key)
                     return "unchanged" if unchanged else "updated"
-            if not permission and check.attempts >= len(_RETRY_US):
-                _fallback(store, db, *key[:2], now)
-                return "fallback"
-            delay = 60_000_000 if permission else _RETRY_US[check.attempts]
+            if permission or check.attempts >= len(_RETRY_US):
+                # Keep the last confirmed content. Only an explicit live deletion can remove it.
+                db.execute("DELETE FROM pending_edits WHERE " + _KEY, key)
+                return "permission" if permission else "exhausted"
             db.execute(
-                "UPDATE pending_edits SET due_us=?, attempts=attempts+? WHERE " + _KEY,
-                (_microseconds(now) + delay, int(not permission), *key),
+                "UPDATE pending_edits SET due_us=?, attempts=attempts+1 WHERE " + _KEY,
+                (_microseconds(now) + _RETRY_US[check.attempts], *key),
             )
-            return "permission" if permission else "retry"
+            return "retry"
     except sqlite3.Error as exc:
         raise _store_error("Edit verification failed", exc) from exc
 

@@ -17,7 +17,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 class EditWorker:
-    """One request at a time. The durable queue owns retries and deduplication."""
+    """Verify one live event at a time, never scan History on a failed lookup."""
 
     def __init__(
         self, store: SQLiteMessageStore, ready: asyncio.Event,
@@ -58,8 +58,11 @@ class EditWorker:
                 return await asyncio.to_thread(retry_edit, self.store, check)
             if record is None:
                 return await asyncio.to_thread(retry_edit, self.store, check)
-        if not self.ready.is_set() or self.channel_for(guild_id, channel_id) is None:
-            return "deferred"
+        if not self.ready.is_set():
+            # The next Gateway session discards the old queue before processing events.
+            return "disconnected"
+        if self.channel_for(guild_id, channel_id) is None:
+            return await asyncio.to_thread(retry_edit, self.store, check, permission=True)
         return await asyncio.to_thread(resolve_edit, self.store, check, record)
 
     async def step(self) -> bool:
