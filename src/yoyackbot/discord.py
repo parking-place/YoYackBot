@@ -15,7 +15,6 @@ import discord
 from discord import app_commands
 
 from yoyackbot import __version__, idiom, self_roast, timing
-from yoyackbot.audit import ResumeAudit
 from yoyackbot.backfill import (
     NOT_READY_NOTICE,
     BackfillError,
@@ -109,7 +108,6 @@ EXECUTION_MATCH_SECONDS = 120  # /처형 call → its audit log entry
 WORKER_STABLE_SECONDS = 300
 # One pass handles at most 20 channels, each page or notice bounded by 60 seconds.
 WORKER_STALL_SECONDS = 900
-SHORT_RESUME = timedelta(seconds=60)
 PREVIEW_NOTICE = "🚧 요약 요청을 해석했소. 실제 요약 기능은 아직 준비 중이오. 🛠️"
 
 
@@ -213,13 +211,6 @@ class YoYackClient(discord.Client):
             ) if self.backfill_store is not None else None
         )
         self.backfill_scheduler = BackfillPageScheduler() if self.backfill_store else None
-        self.resume_audit = (
-            ResumeAudit(
-                self.initial_backfill, self.backfill_scheduler, self._audit_channel,
-                active=self._summary_active,
-            )
-            if self.initial_backfill and self.backfill_scheduler else None
-        )
         self.backfill_holds = RetryHolds()
         self.backfill_retry_seconds: tuple[float, float] = (5, 60)
         self.backfill_restart_seconds: tuple[float, float] = (1, 60)
@@ -230,7 +221,7 @@ class YoYackClient(discord.Client):
         self.edit_worker = (
             EditWorker(
                 self.message_store, self.ready_event,
-                lambda guild, channel: self._audit_channel(guild, channel),
+                lambda guild, channel: self._edit_channel(guild, channel),
             ) if self.message_store is not None and self.backfill_store is not None else None
         )
         self._edit_task: asyncio.Task[None] | None = None
@@ -239,9 +230,10 @@ class YoYackClient(discord.Client):
         self._disconnected_at: datetime | None = None
         self._cache_recheck_pending = False
         self._connection_generation = 0
-        self._resume_candidate = False
+        self._live_events = True
         self._cache_writes = asyncio.Lock()
         self._cache_write_failed = False
+        self._from_checkpoint = False
         self._synced_guild_ids: set[int] = set()
         self.tree = app_commands.CommandTree(self)
         self.executions: SQLiteExecutionStore | None = None
@@ -295,14 +287,14 @@ class YoYackClient(discord.Client):
                 LOGGER.warning("guild_notices_unreadable")
         if self.message_store is not None and self.settings is not None:
             await self._prune_once()
-            if self.backfill_store is None:
-                await self._mark_recheck("startup")
             self._cleanup_task = asyncio.create_task(self._prune_loop())
         if self.backfill_store is not None:
             seeded = await asyncio.to_thread(self.backfill_store.ensure_existing)
             LOGGER.info("initial_backfill_seeded count=%d", seeded)
             self._cache_recheck_pending = True
-            await self._schedule_backfill_gap(self.clock())
+            # Freeze the upper bound at READY, after login, so startup cannot leave a gap.
+            self._live_events = False
+            self._from_checkpoint = True
             self._backfill_task = asyncio.create_task(self._supervise_backfill())
         if self.edit_worker is not None:
             self._edit_task = asyncio.create_task(self.edit_worker.run())
@@ -320,21 +312,32 @@ class YoYackClient(discord.Client):
         self._synced_guild_ids.add(guild.id)
         LOGGER.info("commands_synced count=%d", len(commands))
 
-    async def on_ready(self) -> None:
+    async def _connection_ready(self) -> bool:
+        """READY and RESUMED both end replay. Reserve missed arrivals before serving jobs."""
         generation = self._connection_generation
+        # Queue live events behind this reservation even if an earlier write holds the lock.
+        self._live_events = True
+        async with self._cache_writes:
+            if generation != self._connection_generation:
+                return False
+            await self._resume_accessible_backfills()
+            if generation != self._connection_generation:
+                return False
+            if self._cache_recheck_pending:
+                await self._schedule_backfill_gap(self._disconnected_at)
+        if generation != self._connection_generation:
+            return False
+        self.ready_event.set()
+        self._write_heartbeat()
+        return True
+
+    async def on_ready(self) -> None:
         self.connection_count += 1
         if self.connection_count > 1:
             self._cache_recheck_pending = True
-            self._resume_candidate = False
             self.ready_event.clear()
-        await self._resume_accessible_backfills()
-        if generation != self._connection_generation:
+        if not await self._connection_ready():
             return
-        if self._disconnected_at is not None or self._cache_recheck_pending:
-            await self._schedule_backfill_gap(self._disconnected_at or self.clock())
-        if generation == self._connection_generation:
-            self.ready_event.set()
-        self._write_heartbeat()
         LOGGER.info("gateway_ready guild_count=%d", len(self.guilds))
         if self.executions is not None and self.guilds:
             try:  # settings of servers left while an older release ran (1.4.0)
@@ -381,24 +384,12 @@ class YoYackClient(discord.Client):
                 LOGGER.warning("guild_commands_sync_failed")
 
     async def on_resumed(self) -> None:
-        generation = self._connection_generation
         LOGGER.info("gateway_resumed")
-        await self._resume_accessible_backfills()
-        # RESUMED follows all replayed dispatches. Wait for their asynchronous
-        # cache writes too, before choosing and reserving the verification range.
-        async with self._cache_writes:
-            if generation != self._connection_generation:
-                return
-            if self._disconnected_at is not None or self._cache_recheck_pending:
-                await self._schedule_backfill_gap(
-                    self._disconnected_at or self.clock(), resumed=self._resume_candidate,
-                )
-        if generation == self._connection_generation:
-            self.ready_event.set()
-        self._write_heartbeat()
+        await self._connection_ready()
 
     async def on_disconnect(self) -> None:
-        self._resume_candidate = self.ready_event.is_set() and self.cache_available()
+        # Replayed edits/deletes are not live events. Catch up creations via History only.
+        self._live_events = False
         self._connection_generation += 1
         LOGGER.info("gateway_disconnected")
         self.ready_event.clear()
@@ -425,8 +416,6 @@ class YoYackClient(discord.Client):
             self._backfill_task.cancel()
             await asyncio.gather(self._backfill_task, return_exceptions=True)
             self._backfill_task = None
-        if self.resume_audit is not None:
-            await self.resume_audit.close()
         if self._edit_task is not None:
             self._edit_task.cancel()
             await asyncio.gather(self._edit_task, return_exceptions=True)
@@ -454,9 +443,25 @@ class YoYackClient(discord.Client):
             except OSError:
                 LOGGER.warning("gateway_health_write_failed")
 
+    async def _checkpoint_live(self) -> None:
+        """Save a restart boundary only while writes and the connection are healthy."""
+        if self.backfill_store is None or self._cache_writes.locked():
+            return
+        async with self._cache_writes:
+            if not self.ready_event.is_set() or not self.cache_available() or self._cache_write_failed:
+                return
+            try:
+                await asyncio.to_thread(self.backfill_store.checkpoint, self.clock())
+            except BackfillError:
+                LOGGER.warning("gateway_checkpoint_failed")
+
     async def _heartbeat_loop(self) -> None:
+        ticks = 0
         while True:
             self._write_heartbeat()
+            if ticks == 2:
+                await self._checkpoint_live()
+            ticks = (ticks + 1) % 3
             await asyncio.sleep(10)
 
     async def _prune_once(self) -> None:
@@ -469,66 +474,33 @@ class YoYackClient(discord.Client):
         except MessageStoreError:
             LOGGER.warning("cache_cleanup_failed")
 
-    async def _mark_recheck(self, reason: str) -> bool:
-        if self.message_store is None or self.settings is None:
-            return True
-        end = self.clock()
-        start = end - timedelta(days=self.settings.cache_retention_days)
-        try:
-            count = await asyncio.to_thread(
-                self.message_store.mark_all_watched_recheck, start, end, reason=reason
-            )
-            LOGGER.info("cache_recheck_marked count=%d reason=%s", count, reason)
-        except MessageStoreError:
-            LOGGER.warning("cache_recheck_mark_failed")
-            return False
-        return True
-
-    async def _schedule_backfill_gap(
-        self, disconnected_at: datetime, *, resumed: bool = False,
-    ) -> bool:
+    async def _schedule_backfill_gap(self, disconnected_at: datetime | None) -> bool:
         self._cache_recheck_pending = True
         generation = self._connection_generation
-        if self.backfill_store is None:
-            if not await self._mark_recheck("gateway_gap"):
+        if self.backfill_store is not None:
+            # Do not advance beyond an uncommitted write or a failed startup reservation.
+            start = None if self._from_checkpoint or self._cache_write_failed else disconnected_at
+            end = self.clock()
+            try:
+                count = await asyncio.to_thread(
+                    self.backfill_store.schedule_resume, start=start, end=end,
+                )
+            except BackfillError:
+                LOGGER.warning("backfill_gap_schedule_failed")
                 return False
-            if generation != self._connection_generation:
-                return False
-            self._cache_recheck_pending = False
-            self._disconnected_at = None
-            return True
-        end = self.clock()
-        gap = end - disconnected_at
-        fast = resumed and not self._cache_write_failed and timedelta(0) <= gap <= SHORT_RESUME
-        reserve = (
-            self.backfill_store.schedule_resume if fast
-            else self.backfill_store.schedule_ready_recheck
-        )
-        self._cache_write_failed = False
-        try:
-            count = await asyncio.to_thread(reserve, start=disconnected_at, end=end)
             LOGGER.info(
-                "backfill_gap_scheduled count=%d mode=%s gap_ms=%d",
-                count, "resume" if fast else "full", round(gap.total_seconds() * 1000),
+                "backfill_gap_scheduled count=%d mode=arrivals boundary=%s",
+                count, "checkpoint" if start is None else "disconnect",
             )
-        except BackfillError:
-            self._resume_candidate = False
-            LOGGER.warning("backfill_gap_schedule_failed")
-            return False
         if generation != self._connection_generation:
             return False
-        if fast and self.resume_audit is not None:
-            self.resume_audit.schedule()
+        self._cache_write_failed = False
+        self._from_checkpoint = False
         self._cache_recheck_pending = False
         self._disconnected_at = None
         return True
 
-    async def _summary_active(self, guild_id: int, channel_id: int) -> bool:
-        if self.summary_workflow is None:
-            return False
-        return await self.summary_workflow.states.active(guild_id, channel_id) is not None
-
-    def _audit_channel(self, guild_id: int, channel_id: int) -> discord.TextChannel | None:
+    def _edit_channel(self, guild_id: int, channel_id: int) -> discord.TextChannel | None:
         if not self.ready_event.is_set() or not self.cache_available():
             return None
         channel = self.get_channel(channel_id)
@@ -635,12 +607,16 @@ class YoYackClient(discord.Client):
                 continue
             self.collection_worker = "running"
             self._collection_tick = time.monotonic()
-            if self._cache_recheck_pending and not await self._schedule_backfill_gap(
-                self._disconnected_at or self.clock()
-            ):
-                failures += 1
-                await self._loop_backoff(failures)
-                continue
+            if self._cache_recheck_pending:
+                async with self._cache_writes:
+                    if not self.ready_event.is_set():
+                        continue
+                    if self._cache_recheck_pending:
+                        await self._schedule_backfill_gap(self._disconnected_at)
+                if self._cache_recheck_pending:
+                    failures += 1
+                    await self._loop_backoff(failures)
+                    continue
             try:
                 pending = await asyncio.to_thread(self.backfill_store.pending, self.clock())
             except BackfillError:
@@ -666,8 +642,6 @@ class YoYackClient(discord.Client):
             if runnable:
                 await asyncio.sleep(0.05)
             else:
-                if self.resume_audit is not None:
-                    self.resume_audit.tick()
                 held = self.backfill_holds.wait_seconds(self.clock())
                 await asyncio.sleep(3 if held is None else min(3, max(0.05, held)))
 
@@ -1065,6 +1039,8 @@ class YoYackClient(discord.Client):
                 raise
 
     async def _ingest(self, message: discord.Message) -> None:
+        if not self._live_events:
+            return
         assert message.guild is not None
         async with self._cache_mutation("message_cache_write_failed"):
             result = await self.watch_gate.ingest(
@@ -1074,7 +1050,7 @@ class YoYackClient(discord.Client):
                 self._cache_write_failed = True
 
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
-        if classify_message(after) is not MessageClass.HUMAN_TEXT or after.guild is None:
+        if not self._live_events or classify_message(after) is not MessageClass.HUMAN_TEXT or after.guild is None:
             return
         if self.message_store is not None and after.edited_at is None:
             if getattr(before, "content", None) == after.content:
@@ -1089,7 +1065,7 @@ class YoYackClient(discord.Client):
         await self._ingest(after)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
-        if self.message_store is None or payload.guild_id is None:
+        if not self._live_events or self.message_store is None or payload.guild_id is None:
             return
         author = payload.data.get("author")
         if payload.data.get("webhook_id") is not None or (
@@ -1122,7 +1098,7 @@ class YoYackClient(discord.Client):
             )
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
-        if self.message_store is None or payload.guild_id is None:
+        if not self._live_events or self.message_store is None or payload.guild_id is None:
             return
         async with self._cache_mutation("message_delete_sync_failed"):
             await asyncio.to_thread(
@@ -1133,7 +1109,7 @@ class YoYackClient(discord.Client):
             )
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
-        if self.message_store is None or payload.guild_id is None:
+        if not self._live_events or self.message_store is None or payload.guild_id is None:
             return
         async with self._cache_mutation("message_bulk_delete_sync_failed"):
             await asyncio.to_thread(

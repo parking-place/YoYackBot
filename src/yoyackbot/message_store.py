@@ -244,54 +244,6 @@ class SQLiteMessageStore:
         SQLiteMessageStore._record_observation(connection, values[8])
         return True
 
-    @staticmethod
-    def _reconcile_page(
-        connection: sqlite3.Connection, guild_id: int, channel_id: int,
-        records: Sequence[MessageRecord], *, lower_id: int, before_id: int,
-        start_us: int, end_us: int, fetched_after_us: int, cached_at: datetime,
-        cutoff_us: int,
-    ) -> int:
-        """Reconcile one complete validated page inside the caller's write transaction.
-
-        Snowflake bounds avoid treating a partly fetched millisecond as complete.
-        The caller owns generation checks, cursor updates, and coverage completion.
-        """
-        if (
-            not connection.in_transaction or min(guild_id, channel_id) < 1
-            or lower_id < 0 or before_id < lower_id or start_us >= end_us
-            or len(records) > 100
-        ):
-            raise ValueError("Invalid History reconciliation page")
-        if len({record.message_id for record in records}) != len(records) or any(
-            record.guild_id != guild_id or record.channel_id != channel_id
-            or not lower_id <= record.message_id < before_id
-            or not start_us <= _microseconds(record.created_at) < end_us
-            for record in records
-        ):
-            raise ValueError("History messages must belong to the completed page")
-        lower_us = max(start_us, cutoff_us)
-        if lower_us >= end_us:
-            return 0
-        retained = tuple(record for record in records if _microseconds(record.created_at) >= lower_us)
-        ids = tuple(record.message_id for record in retained)
-        absent = f"AND message_id NOT IN ({','.join('?' for _ in ids)})" if ids else ""
-        deleted = connection.execute(
-            "DELETE FROM messages WHERE guild_id=? AND channel_id=? "
-            "AND message_id>=? AND message_id<? AND created_at_us>=? AND created_at_us<? "
-            "AND cached_at_us<? " + absent,
-            (guild_id, channel_id, lower_id, before_id, lower_us, end_us, fetched_after_us, *ids),
-        ).rowcount
-        for record in retained:
-            current = connection.execute(
-                "SELECT cached_at_us FROM messages WHERE message_id=? "
-                "AND guild_id=? AND channel_id=?",
-                (record.message_id, guild_id, channel_id),
-            ).fetchone()
-            if current is not None and current[0] >= fetched_after_us:
-                continue
-            SQLiteMessageStore._upsert(connection, record, cached_at, cutoff_us=cutoff_us)
-        return deleted
-
     def upsert(self, record: MessageRecord, *, cached_at: datetime) -> None:
         try:
             with self._connection() as connection, connection:
@@ -409,7 +361,7 @@ class SQLiteMessageStore:
         self, connection: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int,
         *, cached_at: datetime, changed: bool,
     ) -> str:
-        """Protect this row from older History pages without restarting their cursor."""
+        """Fence in-flight checks and queue only content changes for a live lookup."""
         from yoyackbot.edit_store import queue_edit
 
         now = self.clock()
@@ -424,7 +376,7 @@ class SQLiteMessageStore:
         self._record_observation(connection, observed_us)
         if not changed:
             return "same"
-        return queue_edit(self, connection, guild_id, channel_id, message_id, now, observed_us)
+        return queue_edit(connection, guild_id, channel_id, message_id, now, observed_us)
 
     def delete_many(self, guild_id: int, channel_id: int, message_ids: set[int]) -> int:
         """Delete scoped IDs in bounded batches without needing message bodies."""

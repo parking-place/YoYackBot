@@ -1,11 +1,11 @@
-"""Ordering, retry and persistence of targeted Gateway edit verification."""
+"""Ordering, retry and overload handling for live Gateway edit verification."""
 
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from test_p2_message_consistency import NOW, message, reconcile, rows, setup_store
+from test_p2_message_consistency import NOW, message, rows, save_history, setup_store
 
 from yoyackbot.edit_store import MAX_PENDING, next_edit, resolve_edit, retry_edit
 from yoyackbot.message_store import MessageStoreError, SQLiteMessageStore, _microseconds
@@ -44,9 +44,8 @@ def test_same_body_only_protects_observation_and_keeps_any_pending_edit(tmp_path
     store = setup_store(tmp_path)
     original = message(edited_at=edited_at)
     store.upsert(original, cached_at=NOW)
-    boundary = store.history_boundary(1, 99)
     ambiguous(store, content=original.content)
-    assert reconcile(store, [], boundary) == 0
+    save_history(store, [])
     assert not pending(store) and not store.recheck(1, 99)
     ambiguous(store)
     queued = pending(store)
@@ -59,7 +58,7 @@ def test_same_body_only_protects_observation_and_keeps_any_pending_edit(tmp_path
     assert not store.drain_edit_counts()
 
 
-def test_bursts_merge_without_pushing_deadline_and_survive_restart(tmp_path):
+def test_bursts_merge_without_pushing_deadline_across_store_connections(tmp_path):
     clock = [NOW]
     store = setup_store(tmp_path, clock=lambda: clock[0])
     store.upsert(message(), cached_at=NOW)
@@ -104,23 +103,22 @@ def test_newer_confirmed_event_cancels_check_and_invalidates_late_delete(tmp_pat
     assert store.drain_edit_counts() == {"queued": 1, "cancelled": 1}
 
 
-def test_history_older_than_event_cannot_resolve_it_and_newer_history_can(tmp_path):
+def test_only_live_lookup_can_resolve_ambiguous_edit_even_if_history_appears_newer(tmp_path):
     clock = [NOW]
     store = setup_store(tmp_path, clock=lambda: clock[0])
     store.upsert(message(), cached_at=NOW)
-    boundary = store.history_boundary(1, 99)
     ambiguous(store)
     fresh = message(content="수정 확인", edited_at=NOW)
-    reconcile(store, [fresh], boundary)
-    assert pending(store) and rows(store)[0][1] == message().content
     clock[0] += timedelta(seconds=2)
     check = next_edit(store)
-    reconcile(store, [fresh], store.history_boundary(1, 99))
+    save_history(store, [fresh])
+    assert pending(store) and rows(store)[0][1] == message().content
+    assert resolve_edit(store, check, fresh) == "updated"
     assert rows(store)[0][1] == fresh.content and not pending(store)
     assert resolve_edit(store, check, None) == "stale"
 
 
-def test_newer_edit_or_resume_during_fetch_retains_work_and_does_not_starve_next_id(tmp_path):
+def test_newer_edit_or_generation_during_fetch_does_not_starve_next_id(tmp_path):
     clock, store, first = prepared(tmp_path)
     store.upsert(message(101), cached_at=clock[0])
     ambiguous(store, 101)
@@ -147,11 +145,10 @@ def test_newer_edit_or_resume_during_fetch_retains_work_and_does_not_starve_next
 
 
 def test_verified_delete_prevents_late_history_and_cached_resurrection(tmp_path):
-    clock, store, check = prepared(tmp_path)
-    boundary = store.history_boundary(1, 99)
+    clock, store, check = prepared(tmp_path, ready=False)
     assert resolve_edit(store, check, None) == "deleted"
     assert not pending(store)
-    reconcile(store, [message()], boundary)
+    save_history(store, [message()])
     assert not store.upsert_if_watched(message(), expected_version=1, cached_at=clock[0])
     assert not rows(store)
 
@@ -198,29 +195,35 @@ def test_wrong_identity_or_inconsistent_revision_cannot_overwrite_cache(tmp_path
     assert not store.recheck(1, 99)
 
 
-def test_permission_wait_does_not_consume_transient_retry_budget(tmp_path):
+@pytest.mark.parametrize("permission", [False, True])
+def test_failure_drops_only_the_unconfirmed_edit_and_never_rescans(tmp_path, permission):
     clock, store, check = prepared(tmp_path)
-    for _ in range(4):
-        assert retry_edit(store, check, permission=True) == "permission"
-        assert pending(store)[0][2] == 0 and next_edit(store) is None
-        clock[0] += timedelta(seconds=60)
-        check = next_edit(store)
-    for seconds in (2, 4):
-        assert retry_edit(store, check) == "retry"
-        assert retry_edit(store, check) == "stale"
-        assert next_edit(store) is None
-        clock[0] += timedelta(seconds=seconds)
-        check = next_edit(store)
-    assert not store.recheck(1, 99)
-    assert retry_edit(store, check) == "fallback"
-    assert not pending(store) and len(store.recheck(1, 99)) == 1
     with sqlite3.connect(store.path) as db:
-        assert db.execute("SELECT reason FROM coverage_recheck").fetchone() == ("edit_fallback",)
+        before = db.execute("SELECT * FROM backfill_state").fetchone()
+    if not permission:
+        for seconds in (2, 4):
+            assert retry_edit(store, check) == "retry"
+            assert retry_edit(store, check) == "stale"
+            assert next_edit(store) is None
+            clock[0] += timedelta(seconds=seconds)
+            check = next_edit(store)
+    store.upsert(message(101), cached_at=clock[0])
+    ambiguous(store, 101)
+    original = rows(store)
+    assert retry_edit(store, check, permission=permission) == (
+        "permission" if permission else "exhausted"
+    )
+    assert resolve_edit(store, check, None) == "stale"
+    assert rows(store) == original and not store.recheck(1, 99)
+    assert [item[0] for item in pending(store)] == [101]
+    clock[0] += timedelta(seconds=2)
+    assert next_edit(store).message_id == 101
+    with sqlite3.connect(store.path) as db:
+        assert db.execute("SELECT * FROM backfill_state").fetchone() == before
 
 
-@pytest.mark.parametrize("phase", ["history", "overlap"])
-@pytest.mark.parametrize("restart", [False, True])
-def test_overload_reserves_one_followup_without_rewinding_progress(tmp_path, phase, restart):
+@pytest.mark.parametrize("phase", ["history", "overlap", "ready"])
+def test_overload_keeps_other_checks_and_never_rewinds_progress(tmp_path, phase):
     clock, store, _ = prepared(tmp_path, ready=False)
     with sqlite3.connect(store.path) as db:
         db.execute("UPDATE backfill_state SET phase=?", (phase,))
@@ -236,22 +239,19 @@ def test_overload_reserves_one_followup_without_rewinding_progress(tmp_path, pha
     ambiguous(store, 200)
     for _ in range(5):
         ambiguous(store, 101)
-    assert [row[0] for row in pending(store)] == [0]
+    assert [row[0] for row in pending(store)] == list(range(100, 100 + MAX_PENDING))
+    assert rows(store)[-1][1] == message(200).content
     assert next_edit(store) is None
     assert store.drain_edit_counts()["overflow"] == 1
     with sqlite3.connect(store.path) as db:
         assert db.execute("SELECT * FROM backfill_state").fetchone() == before
         assert db.execute("SELECT pages FROM backfill_progress").fetchone() == (898,)
-        if not restart:
-            db.execute("UPDATE backfill_state SET phase='ready'")
-    if restart:
-        store.mark_all_watched_recheck(NOW - timedelta(days=30), clock[0], reason="startup")
-    assert next_edit(store) is None
-    assert not pending(store)
-    with sqlite3.connect(store.path) as db:
-        reason = "startup" if restart else "edit_fallback"
-        assert db.execute("SELECT reason FROM coverage_recheck").fetchall() == [(reason,)]
-        assert db.execute("SELECT phase FROM backfill_state").fetchone() == ("history",)
+    assert not store.recheck(1, 99)
+    assert store.delete_many(1, 99, {101}) == 1
+    ambiguous(store, 200)
+    assert len(pending(store)) == MAX_PENDING and pending(store)[-1][0] == 200
+    clock[0] += timedelta(seconds=2)
+    assert next_edit(store) is not None
 
 
 def test_gateway_bulk_delete_and_verified_delete_rollback(tmp_path):

@@ -102,35 +102,44 @@ def test_failed_history_record_rolls_back_coverage_and_messages(tmp_path) -> Non
     assert store.recent(1, 10, NOW, NOW + timedelta(minutes=30)) == []
 
 
-def test_gateway_startup_and_reconnect_require_history_recheck(tmp_path) -> None:
+def test_gateway_reserves_uncovered_arrivals_only_when_ready(tmp_path) -> None:
+    from test_p2_backfill import Pages, finish, setup
+
     async def scenario() -> None:
-        path = tmp_path / "messages.db"
-        watched = SQLiteWatchStore(path)
-        version = watched.replace(1, frozenset({10}))
-        store = SQLiteMessageStore(path, clock=lambda: NOW)
+        current, path, backfills, store, channel = setup(tmp_path)
         settings = Settings.from_environment({
             "DISCORD_BOT_TOKEN": "test-token", "YOYACK_DB_PATH": str(path),
+            "YOYACK_INPUT_DIRECTORY": str(tmp_path / "input"),
         })
-        current = [NOW]
         client = YoYackClient(
-            watch_store=watched, message_store=store, settings=settings,
+            watch_store=backfills.watches, message_store=store, settings=settings,
             clock=lambda: current[0],
         )
         client.tree = SimpleNamespace(sync=AsyncMock(return_value=[]))
+        client._supervise_backfill = AsyncMock()
+        client.initial_backfill.source = Pages()
         try:
+            await finish(client.initial_backfill, backfills, channel)
+            last_healthy = current[0]
+            current[0] += timedelta(hours=2)
             await client.setup_hook()
-            initial = CoverageInterval(10, NOW - timedelta(days=30), NOW)
-            assert store.recheck(1, 10) == [initial]
-            assert store.commit_history_complete(
-                1, initial, [], exhausted=True, expected_version=version, verified_at=NOW
-            )
-            assert store.recheck(1, 10) == []
-            await client.on_disconnect()
-            current[0] = NOW + timedelta(minutes=1)
-            await client.on_resumed()
-            assert store.recheck(1, 10) == [
-                CoverageInterval(10, current[0] - timedelta(days=30), current[0])
+            assert not client.cache_available() and store.recheck(1, 99) == []
+            await client.on_ready()
+            assert store.recheck(1, 99) == [
+                CoverageInterval(99, last_healthy - timedelta(minutes=1), current[0])
             ]
+            await finish(client.initial_backfill, backfills, channel)
+            assert store.recheck(1, 99) == []
+            current[0] += timedelta(hours=1)
+            disconnected = current[0]
+            await client.on_disconnect()
+            current[0] += timedelta(minutes=5)
+            await client.on_resumed()
+            assert store.recheck(1, 99) == [
+                CoverageInterval(99, disconnected - timedelta(minutes=1), current[0])
+            ]
+            await finish(client.initial_backfill, backfills, channel)
+            assert store.recheck(1, 99) == []
         finally:
             await client.close()
 

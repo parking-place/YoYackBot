@@ -353,13 +353,10 @@ def test_normal_summary_uses_ready_cache_only(tmp_path) -> None:
         empty.messages = [gap_message]
         worker.clock = lambda: started + timedelta(seconds=10)
         gap = backfills.get(1, 99)
-        assert gap is not None and gap.phase == "history"
+        assert gap is not None and gap.phase == "overlap"
         assert await worker.step(channel, gap)
-        overlap = backfills.get(1, 99)
-        assert overlap is not None and overlap.phase == "overlap"
-        assert await worker.step(channel, overlap)
         repaired = await collector.collect(channel, guild_id=1, channel_id=99, request=request)
-        assert {item.message_id for item in repaired.messages} == {gap_message.id}
+        assert {item.message_id for item in repaired.messages} == {cached_id, gap_message.id}
 
     asyncio.run(scenario())
 

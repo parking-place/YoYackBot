@@ -1,10 +1,11 @@
-"""P2: reconcile complete retained pages, invalidate work generations, and bound retention."""
+"""Append arrivals, invalidate stale work generations and bound retention."""
 
 import asyncio
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import discord
 import pytest
@@ -51,7 +52,10 @@ def setup(tmp_path, *, retention_days: int = 30):
     now = [NOW]
     path = tmp_path / "messages.sqlite"
     watches = SQLiteWatchStore(path)
-    watches.replace(1, frozenset({99}))
+    # First-watch cursors use the wall clock, which may be far ahead of this fixture.
+    clock = SimpleNamespace(time_ns=lambda: int(NOW.timestamp()) * 10**9)
+    with patch("yoyackbot.watch_store.time", clock):
+        watches.replace(1, frozenset({99}))
     with sqlite3.connect(path) as connection:
         connection.execute("UPDATE backfill_state SET first_watch=0")
     store = SQLiteBackfillStore(path, retention_days=retention_days, clock=lambda: now[0])
@@ -71,27 +75,30 @@ async def finish(worker, store, channel) -> None:
     raise AssertionError("bounded synthetic History did not finish")
 
 
-def test_reconnect_reconciles_old_edits_and_offline_deletions(tmp_path) -> None:
+def test_reconnect_keeps_originals_when_old_messages_are_edited_or_deleted_offline(tmp_path) -> None:
     now, _path, store, messages, channel = setup(tmp_path)
     edited = message(now[0] - timedelta(days=10), 1)
     deleted = message(now[0] - timedelta(days=9), 2)
-    for item in (edited, deleted):
-        messages.upsert(record(item), cached_at=now[0])
+    source = Pages([edited, deleted])
+    worker = InitialBackfill(store, source)
+    asyncio.run(finish(worker, store, channel))
+    originals = messages.recent(1, 99, now[0] - timedelta(days=30), now[0])
+    source.calls.clear()
+    source.items.remove(deleted)
     now[0] += timedelta(hours=2)
     edited.content, edited.edited_at = "오프라인 중 바뀐 본문", now[0] - timedelta(minutes=1)
     store.schedule_ready_recheck(start=now[0] - timedelta(hours=1), end=now[0])
-    worker = InitialBackfill(store, Pages([edited]), page_size=1)
     assert store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
     asyncio.run(finish(worker, store, channel))
     rows = messages.recent(1, 99, now[0] - timedelta(days=30), now[0])
-    assert [(row.message_id, row.content) for row in rows] == [(edited.id, edited.content)]
+    assert len(source.calls) == 1 and len(rows) == 2 and rows == originals
     state, generation, pending = store.readiness_snapshot(
         1, 99, cutoff=now[0] - timedelta(days=30),
     )
     assert state.ready and generation == state.started_us and not pending
 
 
-def test_completed_empty_history_deletes_but_failed_tail_keeps_unvisited_cache(tmp_path) -> None:
+def test_failed_or_empty_pages_never_delete_unvisited_or_missing_messages(tmp_path) -> None:
     now, _path, store, messages, channel = setup(tmp_path)
     old = message(now[0] - timedelta(hours=4), 1)
     recent = message(now[0] - timedelta(hours=1), 2)
@@ -110,16 +117,18 @@ def test_completed_empty_history_deletes_but_failed_tail_keeps_unvisited_cache(t
         with pytest.raises(BackfillError):
             await worker.step(channel, store.get(1, 99))
         assert store.get(1, 99).cursor == cursor
-        assert store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
+        assert store.get(1, 99).phase == "history"
         source.failure = False
         await finish(worker, store, channel)
         assert [row.message_id for row in messages.recent(
             1, 99, now[0] - timedelta(days=1), now[0],
-        )] == [recent.id]
+        )] == [old.id, recent.id]
         source.items.clear()
         store.schedule_ready_recheck(end=now[0])
         await finish(worker, store, channel)
-        assert messages.recent(1, 99, now[0] - timedelta(days=1), now[0]) == []
+        assert [row.message_id for row in messages.recent(
+            1, 99, now[0] - timedelta(days=1), now[0],
+        )] == [old.id, recent.id]
 
     asyncio.run(scenario())
 
@@ -143,7 +152,8 @@ def test_restart_from_every_phase_fetches_new_gap_before_ready(tmp_path, phase: 
         reopened = SQLiteBackfillStore(path, clock=lambda: now[0])
         assert reopened.schedule_ready_recheck(end=now[0]) == 1
         current = reopened.get(1, 99)
-        assert current.phase == "history" and current.started_us > previous.started_us
+        assert current.phase == ("history" if phase == "history" else "overlap")
+        assert current.started_us > previous.started_us
         assert current.token == previous.token
         assert not reopened.save_page(
             previous, (), next_cursor=previous.cursor, next_phase="ready",
@@ -172,7 +182,7 @@ def test_same_tick_reset_invalidates_inflight_page_even_with_same_cursor(tmp_pat
     current = store.get(1, 99)
     assert current.cursor == original.cursor and current.started_us > original.started_us
     assert messages.recent(1, 99, now[0] - timedelta(days=1), now[0]) == []
-    assert store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
+    assert current.phase == "history" and not current.ready
 
 
 def test_unknown_raw_edit_protects_only_its_row_while_history_advances(tmp_path) -> None:
@@ -221,13 +231,14 @@ def test_second_disconnect_during_overlap_keeps_both_arrivals(tmp_path) -> None:
         first = message(now[0] - timedelta(minutes=1), 2)
         source.items.append(first)
         store.schedule_ready_recheck(end=now[0])
-        assert await worker.step(channel, store.get(1, 99))
+        assert await InitialBackfill(store, source, page_size=1).step(channel, store.get(1, 99))
         second_overlap = store.get(1, 99)
-        assert second_overlap.phase == "overlap"
+        assert second_overlap.phase == "overlap" and second_overlap.cursor == first.id
         now[0] += timedelta(minutes=10)
         second = message(now[0] - timedelta(minutes=1), 3)
         source.items.append(second)
         store.schedule_ready_recheck(end=now[0])
+        assert store.get(1, 99).cursor == first.id
         assert not await worker.step(channel, second_overlap)
         assert store.readiness_snapshot(1, 99, cutoff=now[0] - timedelta(days=30))[2]
         await finish(worker, store, channel)

@@ -1,4 +1,4 @@
-"""Short, successful Gateway resumes reuse the verified cache and unfinished work."""
+"""Gateway recovery adds missing arrivals and reuses completed pages."""
 
 import asyncio
 import sqlite3
@@ -21,7 +21,7 @@ def cache(tmp_path, monkeypatch):
     return setup(tmp_path)
 
 
-def test_resume_reconciles_only_the_gap_and_its_safety_margin(cache):
+def test_resume_only_inserts_arrivals_inside_the_gap_and_its_safety_margin(cache):
     now, _, store, messages, channel = cache
     start = NOW + timedelta(seconds=10)
     lower = start - timedelta(seconds=60)
@@ -31,6 +31,7 @@ def test_resume_reconciles_only_the_gap_and_its_safety_margin(cache):
     source = Pages([*older, edited, deleted])
     worker = InitialBackfill(store, source)
     asyncio.run(finish(worker, store, channel))
+    original = messages.recent(1, 99, NOW - timedelta(days=1), NOW)
     previous = store.get(1, 99)
     source.calls.clear()
 
@@ -49,9 +50,9 @@ def test_resume_reconciles_only_the_gap_and_its_safety_margin(cache):
     assert summary_ready(ready) and not recheck
     rows = messages.recent(1, 99, NOW - timedelta(days=1), now[0])
     assert [row.message_id for row in rows] == [item.id for item in reversed(older)] + [
-        edited.id, arrival.id,
+        edited.id, deleted.id, arrival.id,
     ]
-    assert rows[-2].content == edited.content
+    assert rows[:-1] == original
 
 
 def test_resume_reads_a_busy_gap_to_exhaustion_before_accepting_summaries(cache):
@@ -131,7 +132,8 @@ def test_resume_keeps_history_cursor_and_catches_up_after_the_last_page(cache, f
     assert summary_ready(store.get(1, 99))
 
 
-def test_resume_cannot_downgrade_an_outstanding_full_recheck(cache):
+@pytest.mark.parametrize("schedule", [True, False])
+def test_legacy_recheck_marker_does_not_trigger_a_full_sweep(cache, schedule):
     now, path, store, messages, channel = cache
     old = message(NOW - timedelta(days=10), 1)
     source = Pages([old])
@@ -144,12 +146,17 @@ def test_resume_cannot_downgrade_an_outstanding_full_recheck(cache):
             (int(old.created_at.timestamp()) * 1_000_000, int(NOW.timestamp()) * 1_000_000),
         )
     source.items.clear()
+    source.calls.clear()
     now[0] += timedelta(seconds=1)
-    store.schedule_resume(start=NOW, end=now[0])
+    if schedule:
+        store.schedule_resume(start=NOW, end=now[0])
     pending, = store.pending(now[0])
-    assert pending.phase == "history"
+    assert pending.phase == "overlap"
     asyncio.run(finish(worker, store, channel))
-    assert messages.recent(1, 99, NOW - timedelta(days=30), now[0]) == []
+    assert source.calls[0][1] == discord.utils.time_snowflake(NOW - timedelta(seconds=60)) - 1
+    assert [m.message_id for m in messages.recent(1, 99, NOW - timedelta(days=30), now[0])] == [
+        old.id,
+    ]
 
 
 def test_resume_respects_blocks_and_backoff(cache):

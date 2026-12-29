@@ -49,6 +49,7 @@
 - [1.4.4j 요약 범위 자동 조정](Plans/0.DevelopPhase/1.4.4j/README.md)
 - [1.4.4k 요약에 서버 닉네임 사용](Plans/0.DevelopPhase/1.4.4k/README.md)
 - [1.4.4l 주시 채널의 멤버별 말투 분석](Plans/0.DevelopPhase/1.4.4l/README.md)
+- [1.4.4m 재연결 시 새 메시지만 복구](Plans/0.DevelopPhase/1.4.4m/README.md)
 - [프로젝트 비평·버그·기능 제안](Plans/1.Improvements/README.md)
 - [단계별 진행 상태](Plans/0.DevelopPhase/STATUS.md)
 - [각 단계의 GitHub 업로드 완료 규칙](Plans/0.DevelopPhase/GIT_WORKFLOW.md)

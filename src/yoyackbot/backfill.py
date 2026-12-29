@@ -14,7 +14,7 @@ from pathlib import Path
 import discord
 from aiohttp import ClientError
 
-from yoyackbot.backfill_state import advance_progress, reset_recheck, resume_recheck
+from yoyackbot.backfill_state import advance_progress, resume_recheck
 from yoyackbot.domain import MessageRecord
 from yoyackbot.history import DiscordHistorySource, HistoryPageSource
 from yoyackbot.message_store import _SELECT_WITH_REPLY, SQLiteMessageStore, _microseconds
@@ -161,7 +161,6 @@ class CollectionProgress:
     last_progress: datetime | None
     stored_messages: int
     pending_edits: int = 0
-    recheck_reason: str | None = None
 
 
 def summary_ready(state: BackfillState | None) -> bool:
@@ -276,7 +275,7 @@ class SQLiteBackfillStore:
         try:
             with self.watches._connection() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
-                # Consume recheck rows left by an older writer or a previous startup too.
+                # A legacy marker should reserve arrivals, never restart a retained sweep.
                 stale = connection.execute(
                     "SELECT b.guild_id, b.channel_id FROM backfill_state b "
                     "WHERE b.phase='ready' AND EXISTS (SELECT 1 FROM coverage_recheck c "
@@ -284,9 +283,9 @@ class SQLiteBackfillStore:
                     (_us(now - timedelta(days=self.retention_days)),),
                 ).fetchall()
                 for guild_id, channel_id in stale:
-                    reset_recheck(
-                        connection, guild_id, channel_id, now=now,
-                        retention_days=self.retention_days, reason="pending",
+                    resume_recheck(
+                        connection, guild_id, channel_id, start=None, end=now,
+                        retention_days=self.retention_days,
                     )
                 rows = connection.execute(
                     self._select() + "WHERE (phase IN ('history', 'overlap') "
@@ -313,9 +312,7 @@ class SQLiteBackfillStore:
                 state = self._state(row) if row is not None else None
                 pending = connection.execute(
                     "SELECT 1 FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
-                    "AND end_us>? UNION ALL SELECT 1 FROM pending_edits WHERE guild_id=? "
-                    "AND channel_id=? AND message_id=0 LIMIT 1",
-                    (guild_id, channel_id, _us(cutoff), guild_id, channel_id),
+                    "AND end_us>? LIMIT 1", (guild_id, channel_id, _us(cutoff)),
                 ).fetchone() is not None
                 if selected and not pending and summary_ready(state):
                     _check_selection(connection, guild_id, channel_id, selected)
@@ -335,13 +332,13 @@ class SQLiteBackfillStore:
                 ).fetchone()
                 state = self._state(row) if row is not None else None
                 recheck = connection.execute(
-                    "SELECT reason FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
+                    "SELECT 1 FROM coverage_recheck WHERE guild_id=? AND channel_id=? "
                     "AND end_us>? LIMIT 1", (guild_id, channel_id, _us(cutoff)),
-                ).fetchone()
-                edits, fallback = connection.execute(
-                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE message_id=0) FROM pending_edits "
-                    "WHERE guild_id=? AND channel_id=?", (guild_id, channel_id),
-                ).fetchone()
+                ).fetchone() is not None
+                edits = connection.execute(
+                    "SELECT COUNT(*) FROM pending_edits WHERE guild_id=? AND channel_id=? "
+                    "AND message_id>0", (guild_id, channel_id),
+                ).fetchone()[0]
                 progress = connection.execute(
                     "SELECT token, run_started_us, pages, last_cursor, last_progress_us "
                     "FROM backfill_progress WHERE guild_id=? AND channel_id=?",
@@ -359,9 +356,7 @@ class SQLiteBackfillStore:
             if progress[:2] == (state.token, state.started_us) and progress[3] == cursor:
                 pages = progress[2]
                 last = _at(progress[4]) if pages is not None and progress[4] is not None else None
-        reason = recheck[0] if recheck is not None else "edit_fallback" if fallback else None
-        return CollectionProgress(state, reason is not None, pages, last, stored,
-                                  pending_edits=edits - fallback, recheck_reason=reason)
+        return CollectionProgress(state, recheck, pages, last, stored, pending_edits=edits)
 
     def defer(self, state: BackfillState, *, until: datetime) -> None:
         try:
@@ -449,34 +444,36 @@ class SQLiteBackfillStore:
         except sqlite3.Error as exc:
             raise BackfillError("Unable to record collection notice") from exc
 
-    def schedule_ready_recheck(self, *, end: datetime, start: datetime | None = None) -> int:
-        """Recheck retained edits/deletions and new messages from every work phase.
-
-        ``start`` remains accepted for callers reporting their disconnection boundary; edits
-        to older retained messages require a full pass regardless of that creation-time gap.
-        """
-        count = 0
+    def checkpoint(self, at: datetime) -> int:
+        """Persist a healthy Gateway boundary without changing any selection generation."""
+        through = _us(at)
         try:
             with self.watches._connection() as connection, connection:
-                connection.execute("BEGIN IMMEDIATE")
-                rows = connection.execute(
-                    "SELECT guild_id, channel_id FROM watched_channels"
-                ).fetchall()
-                for guild_id, channel_id in rows:
-                    count += reset_recheck(
-                        connection, guild_id, channel_id, now=end,
-                        retention_days=self.retention_days,
-                        reason="gateway_gap" if start is not None else "startup",
-                    )
-            return count
+                return connection.execute(
+                    "UPDATE backfill_state AS b SET verified_us=? "
+                    "WHERE phase='ready' AND blocked_reason IS NULL AND verified_us<? "
+                    "AND (first_watch=0 OR ready_notice_id IS NOT NULL) "
+                    "AND EXISTS (SELECT 1 FROM watched_channels w "
+                    "WHERE w.guild_id=b.guild_id AND w.channel_id=b.channel_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM coverage_recheck c "
+                    "WHERE c.guild_id=b.guild_id AND c.channel_id=b.channel_id) "
+                    "AND NOT EXISTS (SELECT 1 FROM pending_edits e "
+                    "WHERE e.guild_id=b.guild_id AND e.channel_id=b.channel_id)",
+                    (through, through),
+                ).rowcount
         except sqlite3.Error as exc:
-            raise BackfillError("Unable to schedule connection-gap check") from exc
+            raise BackfillError("Unable to checkpoint Gateway arrivals") from exc
 
-    def schedule_resume(self, *, start: datetime, end: datetime) -> int:
-        """Reserve the short overlap atomically across watches after Gateway replay."""
+    def schedule_ready_recheck(self, *, end: datetime, start: datetime | None = None) -> int:
+        """Older callers use the same append-only recovery as Gateway sessions."""
+        return self.schedule_resume(start=start, end=end)
+
+    def schedule_resume(self, *, start: datetime | None = None, end: datetime) -> int:
+        """Fence stale pages, retire previous-session edit requests and reserve arrivals."""
         try:
             with self.watches._connection() as connection, connection:
                 connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DELETE FROM pending_edits")
                 rows = connection.execute(
                     "SELECT guild_id, channel_id FROM watched_channels"
                 ).fetchall()
@@ -489,20 +486,10 @@ class SQLiteBackfillStore:
         except sqlite3.Error as exc:
             raise BackfillError("Unable to reserve resume verification") from exc
 
-    def history_boundary(self, state: BackfillState, *, at: datetime) -> int:
-        try:
-            with self.watches._connection() as connection:
-                return SQLiteMessageStore._history_boundary(
-                    connection, state.guild_id, state.channel_id, at,
-                )
-        except sqlite3.Error as exc:
-            raise BackfillError("Unable to capture History observation boundary") from exc
-
     def save_page(
         self, state: BackfillState, records: Sequence[MessageRecord], *,
         next_cursor: int, next_phase: str, finished_at: datetime | None,
         cached_at: datetime,
-        fetched_after_us: int | None = None, reconcile_lower_id: int | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> bool:
         """Reject stale watch generations before any message from that page is written."""
@@ -530,25 +517,13 @@ class SQLiteBackfillStore:
                 for record in records:
                     if record.guild_id != state.guild_id or record.channel_id != state.channel_id:
                         raise BackfillError("History page channel mismatch")
-                retained = tuple(
-                    record for record in records if _us(record.created_at) >= current_cutoff_us
-                )
-                if fetched_after_us is not None and reconcile_lower_id is not None:
-                    lower_us = state.cutoff_us if state.phase == "history" else state.overlap_start_us
-                    upper_us = (
-                        state.finished_us if state.finished_us is not None else state.started_us
-                    )
-                    assert lower_us is not None
-                    if max(lower_us, current_cutoff_us) < upper_us and reconcile_lower_id < state.cursor:
-                        SQLiteMessageStore._reconcile_page(
-                            connection, state.guild_id, state.channel_id, retained,
-                            lower_id=reconcile_lower_id, before_id=state.cursor,
-                            start_us=lower_us, end_us=upper_us, fetched_after_us=fetched_after_us,
-                            cached_at=cached_at, cutoff_us=current_cutoff_us,
-                        )
-                else:
-                    # Compatibility for direct import adapters; the worker always reconciles.
-                    for record in retained:
+                    if _us(record.created_at) < current_cutoff_us:
+                        continue
+                    # BEGIN IMMEDIATE keeps the existence check and insertion atomic.
+                    # Gateway edits own existing messages. _upsert respects live tombstones.
+                    if connection.execute(
+                        "SELECT 1 FROM messages WHERE message_id=?", (record.message_id,),
+                    ).fetchone() is None:
                         SQLiteMessageStore._upsert(connection, record, cached_at)
                 resumed_cursor = next_cursor
                 if state.phase == "history":
@@ -625,8 +600,6 @@ def _record(message: discord.Message, guild_id: int, channel_id: int) -> Message
 class HistoryPage:
     records: tuple[MessageRecord, ...]
     next_cursor: int
-    lower_id: int
-    fetched_after_us: int
     exhausted: bool
 
 
@@ -671,24 +644,20 @@ class InitialBackfill:
             self.store.save_page, state, page.records,
             next_cursor=page.next_cursor, next_phase=next_phase,
             finished_at=self.clock() if next_phase == "overlap" else None,
-            cached_at=self.clock(), fetched_after_us=page.fetched_after_us,
-            reconcile_lower_id=page.lower_id, clock=self.clock,
+            cached_at=self.clock(), clock=self.clock,
         )
 
     async def read_page(
         self, channel: discord.TextChannel, state: BackfillState, *,
         before: int, start_us: int, end_us: int, can_continue: Callable[[], bool] | None,
     ) -> HistoryPage:
-        """Read and validate one History page for both foreground recovery and idle audits."""
+        """Read and validate one bounded History page."""
         if (
             getattr(channel, "type", None) is not discord.ChannelType.text
             or getattr(channel, "id", None) != state.channel_id
             or getattr(getattr(channel, "guild", None), "id", None) != state.guild_id
         ):
             raise BackfillError("History channel mismatch")
-        fetched_after_us = await asyncio.to_thread(
-            self.store.history_boundary, state, at=self.clock(),
-        )
         lower_us = max(start_us, _us(self.clock() - timedelta(days=self.retention_days)))
         lower_id = discord.utils.time_snowflake(_at(lower_us))
         try:
@@ -726,10 +695,7 @@ class InitialBackfill:
         )
         oldest_us = _us(page[-1].created_at) if page else 0
         exhausted = len(page) < self.page_size or oldest_us < lower_us
-        return HistoryPage(
-            records, page[-1].id if page else before,
-            lower_id if exhausted else page[-1].id, fetched_after_us, exhausted,
-        )
+        return HistoryPage(records, page[-1].id if page else before, exhausted)
 
 
 class BackfillNotifier:

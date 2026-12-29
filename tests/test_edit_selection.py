@@ -12,6 +12,7 @@ from test_p2_cache_workflow import NOW, collect, request, row, runtime
 from yoyackbot.cache_collector import SelectionNotReady
 from yoyackbot.collection_status import collection_lines, not_ready_detail
 from yoyackbot.domain import RequestKind, SummaryResult
+from yoyackbot.edit_store import next_edit, retry_edit
 from yoyackbot.idiom import IdiomResult
 from yoyackbot.state import ChannelStatus
 
@@ -86,28 +87,37 @@ def test_pending_selection_reloads_after_delete_before_model(tmp_path, monkeypat
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("reason", ["unknown_edit_timestamp", "edit_fallback"])
-def test_full_edit_recheck_is_distinct_from_reconnection(tmp_path, monkeypatch, reason):
+def test_failed_live_check_unblocks_the_same_selection_without_history(tmp_path, monkeypatch):
     context = runtime(tmp_path, monkeypatch)
-    context.messages.mark_all_watched_recheck(NOW - timedelta(hours=1), NOW, reason=reason)
+    context.messages.upsert(row(), cached_at=NOW)
+    uncertain(context)
+    for seconds in (2, 2, 4):
+        context.clock.now += timedelta(seconds=seconds)
+        check = next_edit(context.messages)
+        assert check is not None
+        assert retry_edit(context.messages, check) == ("exhausted" if seconds == 4 else "retry")
+    assert asyncio.run(collect(context)).messages[0].content == row().content
     snapshot = progress(context)
-    assert snapshot.recheck_pending and snapshot.pending_edits == 0
-    options = {"now": NOW, "cache_available": True, "worker": "running"}
-    for text in ("\n".join(collection_lines(snapshot, **options)), not_ready_detail(snapshot, **options)):
-        assert "수정" in text and "전체" in text and "연결이 끊긴" not in text
+    assert not snapshot.recheck_pending and snapshot.pending_edits == 0
 
 
-def test_deferred_full_recheck_blocks_all_without_counting_the_marker(tmp_path, monkeypatch):
+def test_reconnect_discards_legacy_fallback_and_live_checks_together(tmp_path, monkeypatch):
     context = runtime(tmp_path, monkeypatch)
+    context.messages.upsert(row(), cached_at=NOW)
+    uncertain(context)
     with sqlite3.connect(context.path) as connection:
         connection.execute(
             "INSERT INTO pending_edits(guild_id, channel_id, message_id, due_us, attempts, "
             "observed_us) VALUES (1, 2, 0, 1, 0, 1)"
         )
-    assert not asyncio.run(context.workflow.collector.ready(1, 2))
+    context.workflow.collector.backfills.schedule_resume(start=NOW, end=NOW + timedelta(seconds=3))
+    with sqlite3.connect(context.path) as connection:
+        assert not connection.execute("SELECT 1 FROM pending_edits").fetchall()
     state = progress(context)
     assert state.recheck_pending and state.pending_edits == 0
-    assert state.recheck_reason == "edit_fallback"
+    assert state.state.phase == "overlap"
+    detail = not_ready_detail(state, now=NOW, cache_available=True, worker="running")
+    assert "새" in detail and "대조" not in detail and "수정" not in detail
 
 
 async def run(context, command, notice):
