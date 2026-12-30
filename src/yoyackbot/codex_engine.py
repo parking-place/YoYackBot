@@ -68,13 +68,13 @@ LOGGER = logging.getLogger(__name__)
 
 # The judge and idiom pick stay at low. Generation uses the same effort on fallback.
 LOW_EFFORT_CALLS = frozenset({"judge", "idiom_select"})
-# 1.4.0 user decision: a server's notices are rewritten for its tone at high.
-HIGH_EFFORT_CALLS = frozenset({"notices"})
+# Style analysis, including a format correction, is independent of summary density.
+HIGH_EFFORT_CALLS = frozenset({"notices", "style", "style_retry"})
 # 1.4.4c user decision: the diet review and the weekly advice (GPT-6.1 Terra) always run at medium,
 # whatever the configured effort.
 MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week"})
 GENERATION_CALLS = frozenset({
-    "summary", "summary_retry", "candidates", "candidates_retry", "style", "style_retry",
+    "summary", "summary_retry", "candidates", "candidates_retry",
 })
 # Only the body grows with the requested density. Each attempt gets its own CLI timeout.
 BODY_TIMEOUT_MULTIPLIER = {
@@ -345,7 +345,7 @@ class CodexSummaryEngine:
         self, messages: Sequence[MessageRecord], *, tone: str | None, display_name: str,
         fast: bool = False,
     ) -> str:
-        """Analyze one speaker with Terra. Retry a malformed report once, never switch models."""
+        """Analyze one speaker with Terra high. Retry a malformed report once, never switch models."""
         data, clipped = await asyncio.to_thread(
             speech_style.serialize, messages, self.settings.max_input_bytes,
         )
@@ -355,7 +355,8 @@ class CodexSummaryEngine:
                 answer = await self._execute(
                     "style_retry" if retry else "style",
                     InputWorkspace.create(root, data, inline=True),
-                    with_data(speech_style.prompt(tone, retry=retry), data), model=TERRA_MODEL,
+                    with_data(speech_style.prompt(tone, retry=retry, count=len(messages)), data),
+                    model=TERRA_MODEL,
                 )
                 report = await asyncio.to_thread(
                     speech_style.render, answer, messages, display_name, clipped=clipped,

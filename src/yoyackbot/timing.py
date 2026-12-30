@@ -25,7 +25,7 @@ CALLS = frozenset({
 })
 KINDS = frozenset({"summary", "idiom", "style"})
 RESULTS = frozenset({"ok", "error", "cancelled", "running"})
-EFFORTS = frozenset({"low", "medium"})
+EFFORTS = frozenset({"low", "medium", "high"})
 # First model output lines the CLI writes to stderr after its start banner.
 MODEL_OUTPUT_LINES = frozenset({"codex", "thinking", "exec"})
 # Lines the CLI prints itself; a prompt line that looks like one is neutralized before sending.

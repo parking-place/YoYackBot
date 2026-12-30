@@ -30,7 +30,7 @@ def main() -> None:
     version = (REPO / "VERSION").read_text(encoding="utf-8").strip()
     project = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
     package = (REPO / "src/yoyackbot/__init__.py").read_text(encoding="utf-8")
-    assert version == project["project"]["version"] == "1.4.4.13"
+    assert version == project["project"]["version"] == "1.4.4.14"
     assert f'__version__ = "{version}"' in package
 
     matrix = (PLAN / "TEST_MATRIX.md").read_text()
@@ -560,6 +560,19 @@ def main() -> None:
     assert len(recovery_rows) == 1
     recovery_done = int("| DONE |" in recovery_rows[0])
 
+    detailed_style = PLAN / "1.4.4n"
+    assert (detailed_style / "01-style.md").is_file()
+    detailed_style_checks = re.findall(
+        r"^\| `(T144n-P1-[AB])` \|", (detailed_style / "TEST_MATRIX.md").read_text(), re.MULTILINE
+    )
+    assert sorted(detailed_style_checks) == ["T144n-P1-A", "T144n-P1-B"]
+    detailed_style_rows = [
+        line for line in (detailed_style / "STATUS.md").read_text().splitlines()
+        if line.startswith("| [1.4.4n-P1]")
+    ]
+    assert len(detailed_style_rows) == 1
+    detailed_style_done = int("| DONE |" in detailed_style_rows[0])
+
     for document in [REPO / "README.md", *PLAN.rglob("*.md")]:
         text = document.read_text()
         assert text.count("```") % 2 == 0, f"unclosed fence: {document}"
@@ -615,7 +628,8 @@ def main() -> None:
         f"1.4.4j {auto_range_done}/1 phase, {len(auto_range_checks)} checks; "
         f"1.4.4k {nickname_done}/1 phase, {len(nickname_checks)} checks; "
         f"1.4.4l {style_done}/1 phase, {len(style_checks)} checks; "
-        f"1.4.4m {recovery_done}/1 phase, {len(recovery_checks)} checks"
+        f"1.4.4m {recovery_done}/1 phase, {len(recovery_checks)} checks; "
+        f"1.4.4n {detailed_style_done}/1 phase, {len(detailed_style_checks)} checks"
     )
 
 

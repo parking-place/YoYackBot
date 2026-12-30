@@ -20,6 +20,13 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 # Rows materialized per SQLite fetch while a selection is checked against the input budget.
 READ_BATCH_ROWS = 128
+# Match Python's str.strip() when filtering an author's messages before LIMIT.
+# SQLite's default ltrim only recognizes the ordinary ASCII space.
+_AUTHOR_WHITESPACE = (
+    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
 # 1.3.0: `!!말하자면` commands cached by an older release or by an edit are not conversation.
 # A filter only (the row stays), applied before any LIMIT.
 _NOT_IDIOM_COMMAND = (
@@ -485,10 +492,9 @@ class SQLiteMessageStore:
         rows = self._read(
             _SELECT_WITH_REPLY
             + "WHERE m.guild_id=? AND m.channel_id=? AND m.author_id=? AND m.created_at_us>=? "
-            "AND m.created_at_us<? AND trim(m.content, ' ' || char(9) || char(10) || char(13))!='' "
-            "AND substr(ltrim(m.content, ' ' || char(9) || char(10) || char(13)), 1, 2)!='!!' "
+            "AND m.created_at_us<? AND substr(ltrim(m.content, ?), 1, 2) NOT IN ('', '!!') "
             "ORDER BY m.created_at_us DESC, m.message_id DESC LIMIT ?",
-            (guild_id, channel_id, author_id, start_us, end_us, limit),
+            (guild_id, channel_id, author_id, start_us, end_us, _AUTHOR_WHITESPACE, limit),
             failure="Author message read failed", max_bytes=None, on_rows=None,
         )
         return rows[::-1]

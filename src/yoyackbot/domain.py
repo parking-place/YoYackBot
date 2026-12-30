@@ -10,6 +10,9 @@ if TYPE_CHECKING:
     from yoyackbot.scope import RangeScope
 
 
+STYLE_MESSAGE_LIMIT = 2_000
+
+
 class SummaryMode(Enum):
     """Trusted prompt density; it never changes the collected range."""
 
