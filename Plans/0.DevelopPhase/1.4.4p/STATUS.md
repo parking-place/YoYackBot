@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4p-P1](01-style-preview.md) | 말투 분석 미리보기와 대상자 멘션 | IN_PROGRESS | 진행 중 |
+| [1.4.4p-P1](01-style-preview.md) | 말투 분석 미리보기와 대상자 멘션 | PUSH_PENDING | [검증 자료](../evidence/1.4.4p-P1.md) |
