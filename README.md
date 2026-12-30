@@ -52,6 +52,7 @@
 - [1.4.4m 재연결 시 새 메시지만 복구](Plans/0.DevelopPhase/1.4.4m/README.md)
 - [1.4.4n 말투 분석을 최근 2,000개 메시지로 확대](Plans/0.DevelopPhase/1.4.4n/README.md)
 - [1.4.4o 말투 분석 결과 채널 설정](Plans/0.DevelopPhase/1.4.4o/README.md)
+- [1.4.4p 말투 분석 미리보기와 대상자 멘션](Plans/0.DevelopPhase/1.4.4p/README.md)
 - [프로젝트 비평·버그·기능 제안](Plans/1.Improvements/README.md)
 - [단계별 진행 상태](Plans/0.DevelopPhase/STATUS.md)
 - [각 단계의 GitHub 업로드 완료 규칙](Plans/0.DevelopPhase/GIT_WORKFLOW.md)

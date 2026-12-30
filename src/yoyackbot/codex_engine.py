@@ -344,7 +344,7 @@ class CodexSummaryEngine:
     async def analyze_style(
         self, messages: Sequence[MessageRecord], *, tone: str | None, display_name: str,
         fast: bool = False,
-    ) -> str:
+    ) -> speech_style.StyleReport:
         """Analyze one speaker with Terra high. Retry a malformed report once, never switch models."""
         data, clipped = await asyncio.to_thread(
             speech_style.serialize, messages, self.settings.max_input_bytes,

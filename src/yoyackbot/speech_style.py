@@ -3,12 +3,13 @@
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 
 import discord
 from discord import app_commands
 
 from yoyackbot.domain import STYLE_MESSAGE_LIMIT, MessageRecord
-from yoyackbot.notices import MESSAGE_LIMIT
+from yoyackbot.notices import CATALOG, MESSAGE_LIMIT, localize
 from yoyackbot.output import escape_markdown
 from yoyackbot.output_quality import HATE_TERMS, inspect_output
 from yoyackbot.speaker_names import safe_display_name
@@ -148,9 +149,28 @@ def _scene_lines(scenes: object) -> list[tuple[str, list[str]]] | None:
     return checked
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class StyleReport:
+    """Both posts use the same validated, escaped quip and the same sample."""
+
+    text: str
+    quip: str
+    count: int
+
+    def preview(self, guild_id: int, target_id: int, jump_url: str) -> str:
+        title = CATALOG["style_channel.preview"].text.format(target=f"<@{target_id}>")
+        caution = " · 표본 부족" if self.count < RECENT_LIMIT else ""
+        return (
+            f"{localize(guild_id, title)}\n"
+            f"📊 메시지 {self.count:,}개 분석 완료{caution}\n\n"
+            f"> {self.quip}\n\n"
+            f"🔗 **[전체 분석 결과 보기]({jump_url})**"
+        )
+
+
 def render(
     answer: str, messages: Sequence[MessageRecord], display_name: str, *, clipped: bool,
-) -> str | None:
+) -> StyleReport | None:
     """The bot owns all markup, counts, scores' bounds and the public display name."""
     try:
         result = json.loads(answer)
@@ -214,7 +234,9 @@ def render(
         f"🎭 **상황별 말투 재현** · AI 창작 예문\n{sample}\n\n"
         f"📝 **요약창섭의 한줄평**\n> {fields['quip']}"
     )
-    return report if utf16_length(report) <= MESSAGE_LIMIT else None
+    if utf16_length(report) > MESSAGE_LIMIT:
+        return None
+    return StyleReport(report, fields["quip"], len(messages))
 
 
 def install_style_command(

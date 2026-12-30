@@ -17,11 +17,12 @@ from yoyackbot.codex_runner import CodexRunError
 from yoyackbot.cooldown import SQLiteCooldownStore
 from yoyackbot.domain import MessageRecord
 from yoyackbot.settings_backup import backup_settings
+from yoyackbot.speech_style import StyleReport
 from yoyackbot.state import AdmissionKind, ChannelStates, CooldownKind
 from yoyackbot.tone_presets import BY_KEY
 from yoyackbot.watch_store import SQLiteWatchStore
 
-REPORT = "🧬 별빛님의 말투 분석 결과"
+REPORT = StyleReport("🧬 별빛님의 말투 분석 결과", "말끝에 웃음이 달렸소.", 1)
 ROW = MessageRecord(2000, 1, 2, 3, "옛별명", "합성 발화", NOW - timedelta(minutes=1))
 
 
@@ -67,7 +68,7 @@ def test_last_2000_eligible_messages_only_with_server_nickname_and_tone(ctx, cap
     assert kwargs["tone"] == tone and kwargs["display_name"] == "별빛" and kwargs["fast"]
     ctx.channel.send.assert_awaited_once()
     post = ctx.channel.send.await_args
-    assert post.args[0] == REPORT
+    assert post.args[0] == REPORT.text
     mentions = post.kwargs["allowed_mentions"]
     assert not mentions.users and not mentions.roles and not mentions.everyone
     assert all(text not in caplog.text for text in ("합성 대화", "합성 발화", "별빛"))
