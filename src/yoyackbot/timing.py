@@ -21,9 +21,9 @@ STAGES = ("received", "admitted", "start_notice", "collected", "queued", "posted
 CALLS = frozenset({
     "summary", "summary_retry", "candidates", "judge", "candidates_retry",
     "idiom_candidates", "idiom_candidates_retry", "idiom_select",
-    "style", "style_retry",
+    "style", "style_retry", "praise", "praise_retry",
 })
-KINDS = frozenset({"summary", "idiom", "style"})
+KINDS = frozenset({"summary", "idiom", "style", "praise"})
 RESULTS = frozenset({"ok", "error", "cancelled", "running"})
 EFFORTS = frozenset({"low", "medium", "high"})
 # First model output lines the CLI writes to stderr after its start banner.

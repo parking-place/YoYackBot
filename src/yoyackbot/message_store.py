@@ -27,10 +27,11 @@ _AUTHOR_WHITESPACE = (
     "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
     "\u2028\u2029\u202f\u205f\u3000"
 )
-# 1.3.0: `!!말하자면` commands cached by an older release or by an edit are not conversation.
+# Commands cached by an older release or by an edit are not conversation.
 # A filter only (the row stays), applied before any LIMIT.
-_NOT_IDIOM_COMMAND = (
-    "AND substr(ltrim(m.content, ' ' || char(9) || char(10) || char(13)), 1, 6)!='!!말하자면' "
+_NOT_CHAT_COMMAND = (
+    "AND ltrim(m.content, ?) NOT GLOB '!!말하자면*' "
+    "AND ltrim(m.content, ?) NOT GLOB '!!억빠*' "
 )
 _SELECT_WITH_REPLY = (
     "SELECT m.message_id, m.guild_id, m.channel_id, m.author_id, m.author_name, m.content, "
@@ -472,9 +473,10 @@ class SQLiteMessageStore:
         return self._read(
             _SELECT_WITH_REPLY
             + "WHERE m.guild_id=? AND m.channel_id=? AND m.created_at_us>=? "
-            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + _NOT_IDIOM_COMMAND +
+            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + _NOT_CHAT_COMMAND +
             "ORDER BY m.created_at_us, m.message_id",
-            (guild_id, channel_id, start_us, end_us, exclude_id, exclude_id),
+            (guild_id, channel_id, start_us, end_us, exclude_id, exclude_id,
+             _AUTHOR_WHITESPACE, _AUTHOR_WHITESPACE),
             failure="Message read failed", max_bytes=max_bytes, on_rows=on_rows,
         )
 
@@ -558,9 +560,9 @@ class SQLiteMessageStore:
         return self._read(
             _SELECT_WITH_REPLY
             + "WHERE m.guild_id=? AND m.channel_id=? AND m.created_at_us>=? "
-            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + anchor + _NOT_IDIOM_COMMAND +
+            "AND m.created_at_us<? AND (? IS NULL OR m.message_id!=?) " + anchor + _NOT_CHAT_COMMAND +
             "ORDER BY m.created_at_us DESC, m.message_id DESC LIMIT ?",
-            (*params, limit),
+            (*params, _AUTHOR_WHITESPACE, _AUTHOR_WHITESPACE, limit),
             failure="Latest message read failed", max_bytes=max_bytes, on_rows=on_rows,
             include_overflow=include_overflow,
         )

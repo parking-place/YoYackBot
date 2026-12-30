@@ -325,6 +325,12 @@ _ENTRIES = (
     Notice("style_channel.changed", "🛑 도중에 결과 채널이 바뀌어 말투 분석을 멈췄소. 다시 요청하시오."),
     Notice("style_channel.preview", "🧬 **{target}님의 말투를 해부했소!**"),
     Notice("style_channel.link_failed", "📮 말투 분석 결과는 올렸으나 요청한 채널에 링크를 남기지 못했소."),
+    # 1.4.4q !!억빠
+    Notice("praise.usage", "↩️ 칭찬할 메시지에 답장으로 `!!억빠`만 보내시오. 왜 대단한지 5줄 이내로 써 드리겠소."),
+    Notice("praise.empty", "📄 답장한 메시지에 글이 없소. 글이 있는 메시지를 골라 주시오."),
+    Notice("praise.unavailable", "🔍 원문을 확인할 수 없소. 수정이나 삭제 여부와 읽기 권한을 확인하시오."),
+    Notice("praise.failed", "🤔 마땅한 찬사가 떠오르지 않소. 잠시 뒤 다시 부르시오."),
+    Notice("praise.busy", "⏳ 지금 이 채널에서 찬사를 쓰고 있소. 다 쓰면 다시 부르시오."),
     # 1.4.1 /사면
     Notice("pardon.done", "🕊️ {target}의 처형을 풀었소. 📝 사유: {reason}"),
     Notice("pardon.not_allowed", "🚫 사면은 처형 역할이 있는 사람이나 관리자만 할 수 있소. 🙅"),
