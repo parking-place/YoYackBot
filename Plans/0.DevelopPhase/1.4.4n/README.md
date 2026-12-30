@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-style.md) | 분석 범위 확대, 상세 결과와 게시, 검증과 배포 | IN_PROGRESS |
+| [P1](01-style.md) | 분석 범위 확대, 상세 결과와 게시, 검증과 배포 | PUSH_PENDING |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
