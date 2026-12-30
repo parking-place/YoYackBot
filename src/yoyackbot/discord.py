@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Protocol
 
 import discord
+from aiohttp import ClientError
 from discord import app_commands
 
 from yoyackbot import __version__, idiom, self_roast, timing
@@ -887,7 +888,7 @@ class YoYackClient(discord.Client):
             BOOK.set(guild_id, table)
         LOGGER.info("guild_notices_preset preset=%s written=%d stored=%s", key, len(table), stored)
 
-    def _notice_engine(self) -> object | None:
+    def _get_workflow(self) -> SummaryWorkflow | None:
         if (
             self.summary_workflow is None and self.settings is not None
             and isinstance(self.watch_store, SQLiteWatchStore) and self.message_store is not None
@@ -898,7 +899,10 @@ class YoYackClient(discord.Client):
                 )
             except CodexContractError:
                 LOGGER.warning("summary_workflow_unavailable type=CodexContractError")
-        return getattr(self.summary_workflow, "engine", None)
+        return self.summary_workflow
+
+    def _notice_engine(self) -> object | None:
+        return getattr(self._get_workflow(), "engine", None)
 
     async def _write_notices(
         self, guild_id: int, version: int, tone: str,
@@ -1149,7 +1153,7 @@ class YoYackClient(discord.Client):
         if self.observe_channel_id is not None and message.channel.id == self.observe_channel_id:
             LOGGER.info("gateway_test_human_event has_content=%s", bool(message.content))
         route = route_trigger(message.content)
-        if route.kind in (RouteKind.SUMMARY, RouteKind.IDIOM):
+        if route.kind in (RouteKind.SUMMARY, RouteKind.IDIOM, RouteKind.PRAISE):
             timing.begin(getattr(message, "created_at", None))  # 0 ms of `request_timing`
         if route.kind is RouteKind.HELP:
             LOGGER.info("help_request surface=text")
@@ -1159,6 +1163,9 @@ class YoYackClient(discord.Client):
             )
             return
         assert message.guild is not None
+        if route.kind is RouteKind.PRAISE:
+            await self._on_praise(message, has_options=bool(route.options))
+            return
         if route.kind in (RouteKind.USAGE, RouteKind.STATUS, RouteKind.CHANNELS):
             async def send_usage(notice: str) -> None:
                 await message.channel.send(
@@ -1259,6 +1266,38 @@ class YoYackClient(discord.Client):
             )
             return
         await self._ingest(message)
+
+    async def _on_praise(self, message: discord.Message, *, has_options: bool) -> None:
+        """A same-channel reply selects one message, never a range or surrounding chat."""
+        assert message.guild is not None
+        guild_id, channel_id = message.guild.id, message.channel.id
+
+        async def send(notice: str) -> None:
+            try:
+                await message.channel.send(
+                    localize(guild_id, notice), allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except (discord.DiscordException, ClientError, OSError):
+                LOGGER.warning("praise_notice_failed")
+
+        async def handle(lease: ChannelLease) -> None:
+            target_id = reply_target(message, guild_id, channel_id)
+            if (
+                has_options or target_id is None
+                or getattr(message.reference, "type", None) is discord.MessageReferenceType.forward
+            ):
+                await send(CATALOG["praise.usage"].text)
+                return
+            workflow = self._get_workflow()
+            if workflow is None:
+                await send(UNAVAILABLE_NOTICE)
+                return
+            await workflow.run_praise(message.channel, lease, target_id, send)
+
+        await self.watch_gate.request(
+            guild_id, channel_id, is_help=False, help_reply=lambda: send(CATALOG["praise.usage"].text),
+            unwatched_reply=send, unavailable_reply=send, summarize=handle,
+        )
 
     async def _on_idiom(self, message: discord.Message, *, usage: bool) -> None:
         """`!!말하자면` (1.3.0): fixed casual notices; a reply never changes its range."""

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
 
-from yoyackbot import speech_style
+from yoyackbot import praise, speech_style
 from yoyackbot.codex import (
     SUMMARY_EFFORT,
     TERRA_MODEL,
@@ -70,9 +70,8 @@ LOGGER = logging.getLogger(__name__)
 LOW_EFFORT_CALLS = frozenset({"judge", "idiom_select"})
 # Style analysis, including a format correction, is independent of summary density.
 HIGH_EFFORT_CALLS = frozenset({"notices", "style", "style_retry"})
-# 1.4.4c user decision: the diet review and the weekly advice (GPT-6.1 Terra) always run at medium,
-# whatever the configured effort.
-MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week"})
+# Diet reviews, weekly advice and reply praise always use medium, regardless of the base effort.
+MEDIUM_EFFORT_CALLS = frozenset({"diet", "diet_week", "praise", "praise_retry"})
 GENERATION_CALLS = frozenset({
     "summary", "summary_retry", "candidates", "candidates_retry",
 })
@@ -340,6 +339,23 @@ class CodexSummaryEngine:
                 "self_roast_retry" if retry else "self_roast",
                 InputWorkspace.create(root, data, inline=True), with_data(prompt, data),
             )
+
+    async def praise(self, content: str, *, tone: str | None, fast: bool = False) -> str:
+        """One Terra medium answer, with at most one correction for an unusable reply."""
+        data = praise.serialize(content, self.settings.max_input_bytes)
+        root = self.settings.input_directory.absolute()
+        async with self._slots, fast_tier(fast):
+            for retry in (False, True):
+                answer = await self._execute(
+                    "praise_retry" if retry else "praise",
+                    InputWorkspace.create(root, data, inline=True),
+                    with_data(praise.prompt(tone, retry=retry), data),
+                    model=TERRA_MODEL,
+                )
+                text = praise.validate(answer, content)
+                if text is not None:
+                    return text
+        raise CodexRunError(CodexFailure.OUTPUT_INVALID)
 
     async def analyze_style(
         self, messages: Sequence[MessageRecord], *, tone: str | None, display_name: str,

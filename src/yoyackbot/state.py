@@ -25,6 +25,7 @@ class CooldownKind(Enum):
     SUMMARY = "summary"
     IDIOM = "idiom"
     STYLE = "style"
+    PRAISE = "praise"
 
 
 class AdmissionKind(Enum):
@@ -63,6 +64,7 @@ class ChannelStates:
             CooldownKind.SUMMARY: cooldowns,
             CooldownKind.IDIOM: idiom_cooldowns,
             CooldownKind.STYLE: style_cooldowns,
+            CooldownKind.PRAISE: None,  # Only share the in-flight channel slot.
         }
         self.clock = clock or (lambda: datetime.now(UTC))
         self.monotonic = monotonic or time.monotonic

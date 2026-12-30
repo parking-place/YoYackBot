@@ -9,6 +9,7 @@ from yoyackbot.domain import SummaryMode
 
 TRIGGER = "!!요약좀"
 IDIOM_TRIGGER = "!!말하자면"
+PRAISE_TRIGGER = "!!억빠"
 USAGE_WORD = "사용량"
 STATUS_WORD = "상태"
 CHANNELS_WORD = "채널"
@@ -75,6 +76,7 @@ class RouteKind(Enum):
     CHANNELS = "channels"
     IDIOM = "idiom"              # 1.3.0 `!!말하자면` alone
     IDIOM_USAGE = "idiom_usage"  # `!!말하자면` with words after it, repeated or mixed
+    PRAISE = "praise"            # only a reply with no options runs the model
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,8 @@ def route_trigger(content: str) -> TriggerRoute:
     `!!요약좀`, it is a usage notice; inside an ordinary sentence it is just conversation.
     """
     stripped = content.strip()
+    if stripped.startswith(PRAISE_TRIGGER):
+        return TriggerRoute(RouteKind.PRAISE, stripped[len(PRAISE_TRIGGER):].strip())
     if stripped == IDIOM_TRIGGER:
         return TriggerRoute(RouteKind.IDIOM)
     if stripped.startswith(IDIOM_TRIGGER) or (IDIOM_TRIGGER in content and TRIGGER in content):

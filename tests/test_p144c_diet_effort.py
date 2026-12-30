@@ -50,7 +50,7 @@ def test_the_diet_calls_run_at_medium_whatever_the_setting(tmp_path, configured)
 
     asyncio.run(scenario())
     assert calls == [(TERRA_MODEL, "medium"), (TERRA_MODEL, "medium")]
-    assert MEDIUM_EFFORT_CALLS == {"diet", "diet_week"}
+    assert MEDIUM_EFFORT_CALLS == {"diet", "diet_week", "praise", "praise_retry"}
 
 
 @pytest.mark.parametrize("configured", ["low", "medium"])

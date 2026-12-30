@@ -83,6 +83,8 @@ class StyleChannelError(RuntimeError):
 
 def _busy_message(job: ActiveJob | None) -> str:
     if job is not None:
+        if job.kind is CooldownKind.PRAISE:
+            return CATALOG["praise.busy"].text
         if job.kind is CooldownKind.STYLE:
             return CATALOG["style.busy"].text
         if job.kind is CooldownKind.IDIOM:
@@ -334,6 +336,97 @@ class SummaryWorkflow:
         finally:
             if not completed:
                 await self.states.finish(guild_id, channel_id)
+
+    async def run_praise(
+        self, channel: discord.TextChannel, lease: ChannelLease, target_id: int,
+        send_notice: Callable[[str], Awaitable[None]],
+    ) -> None:
+        """Praise one live message. A strict reply prevents an orphan post on deletion."""
+        guild_id, channel_id = lease.guild_id, lease.channel_id
+        metrics = AuthorMetrics()
+        timeline = timing.claim()
+        task = asyncio.current_task()
+        if task is not None:
+            self._jobs.add(task)
+        admitted = False
+
+        async def allowed() -> bool:
+            return (
+                channel.type is discord.ChannelType.text and channel.id == channel_id
+                and channel.guild.id == guild_id and await self._channel_ready(channel, lease)
+            )
+
+        async def original() -> tuple[str, datetime | None]:
+            if not await allowed():
+                raise JobInvalidated
+            message = await channel.fetch_message(target_id)
+            if (
+                message.id != target_id or message.channel.id != channel_id
+                or message.guild is None or message.guild.id != guild_id
+            ):
+                raise JobInvalidated
+            return message.content, message.edited_at
+
+        try:
+            if self.closing:
+                raise QueueClosed
+            admission = await self.states.admit(guild_id, channel_id, kind=CooldownKind.PRAISE)
+            if admission.kind is not AdmissionKind.ACCEPTED:
+                metrics.outcome = "busy"
+                await send_notice(_busy_message(admission.job))
+                return
+            admitted = True
+            timing.mark("admitted")
+            if admission.job is not None:
+                admission.job.announced.set()
+            # The cache may predate an offline edit or deletion. Never consult channel history.
+            snapshot = await original()
+            content, _ = snapshot
+            if not content.strip():
+                metrics.outcome = "empty"
+                await send_notice(CATALOG["praise.empty"].text)
+                return
+            timing.mark("collected")
+            fast = await self._fast(guild_id, metrics)
+            tone = await self._author_tone(guild_id, metrics)
+            text = await self._guarded_model(
+                lambda: self.engine.praise(content, tone=tone, fast=fast),
+                guild_id=guild_id, size=1, metrics=metrics, can_continue=allowed,
+            )
+            if await original() != snapshot or not await allowed():
+                raise JobInvalidated
+            await channel.send(
+                text, reference=discord.MessageReference(
+                    guild_id=guild_id, channel_id=channel_id, message_id=target_id,
+                    fail_if_not_exists=True,
+                ),
+                allowed_mentions=discord.AllowedMentions.none(), mention_author=False,
+                suppress_embeds=True,
+            )
+            timing.mark("posted")
+            metrics.outcome = "success"
+        except (JobInvalidated, discord.DiscordException, ClientError, OSError):
+            metrics.outcome = "unavailable"
+            await send_notice(CATALOG["praise.unavailable"].text)
+        except (QueueClosed, QueueFull, QueueWaitExpired):
+            metrics.outcome = "queue_error"
+            await send_notice(CATALOG["praise.failed"].text)
+        except (CodexRunError, InputFileError):
+            metrics.outcome = "model_error"
+            await send_notice(CATALOG["praise.failed"].text)
+        except asyncio.CancelledError:
+            metrics.outcome = "cancelled"
+            raise
+        except Exception:  # noqa: BLE001
+            metrics.outcome = "unexpected"
+            LOGGER.warning("praise_job_failed")
+            await send_notice(CATALOG["praise.failed"].text)
+        finally:
+            if admitted:
+                await self.states.finish(guild_id, channel_id)
+            timeline.emit("praise", metrics.request_id, metrics.outcome)
+            if task is not None:
+                self._jobs.discard(task)
 
     async def run_style(
         self, channel: discord.TextChannel, lease: ChannelLease,
