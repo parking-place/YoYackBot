@@ -88,6 +88,8 @@ from yoyackbot.speech_style import install_style_command
 from yoyackbot.speed import SQLiteSpeedStore
 from yoyackbot.speed_config import install_speed_command
 from yoyackbot.status_report import StatusReport, collect_status, status_message
+from yoyackbot.style_channel import SQLiteStyleChannelStore
+from yoyackbot.style_channel_config import install_style_channel_command
 from yoyackbot.tone import SQLiteToneStore
 from yoyackbot.tone_config import install_tone_command, notices_report
 from yoyackbot.tone_presets import find_preset, preset_notices
@@ -237,6 +239,7 @@ class YoYackClient(discord.Client):
         self._synced_guild_ids: set[int] = set()
         self.tree = app_commands.CommandTree(self)
         self.executions: SQLiteExecutionStore | None = None
+        self.style_channels: SQLiteStyleChannelStore | None = None
         # (guild, target) -> (caller, expiry): a /처형 the bot ran, credited to its caller (1.4.0)
         self._execution_callers: dict[tuple[int, int], tuple[int, float]] = {}
         # 1.4.0: each server's notices in its tone; one rewrite at a time per server
@@ -261,6 +264,8 @@ class YoYackClient(discord.Client):
             install_speed_command(
                 self.tree, SQLiteSpeedStore(settings.database_path), self.manager_roles,
             )
+            self.style_channels = SQLiteStyleChannelStore(settings.database_path)
+            install_style_channel_command(self.tree, self.style_channels, self.manager_roles)
             self.executions = SQLiteExecutionStore(settings.database_path)
             install_execution_settings(self.tree, self.executions, self.manager_roles)
             install_execute_command(self.tree, self.executions, self.remember_execution)
@@ -339,6 +344,13 @@ class YoYackClient(discord.Client):
         if not await self._connection_ready():
             return
         LOGGER.info("gateway_ready guild_count=%d", len(self.guilds))
+        if self.style_channels is not None and self.guilds:
+            try:
+                await asyncio.to_thread(
+                    self.style_channels.keep_only, [guild.id for guild in self.guilds],
+                )
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("style_channel_settings_prune_failed")
         if self.executions is not None and self.guilds:
             try:  # settings of servers left while an older release ran (1.4.0)
                 removed = await asyncio.to_thread(
@@ -727,6 +739,12 @@ class YoYackClient(discord.Client):
                 LOGGER.info("watched_channel_deleted")
         except Exception:  # noqa: BLE001
             LOGGER.warning("watched_channel_delete_cleanup_failed")
+        if self.style_channels is not None:
+            try:
+                if await asyncio.to_thread(self.style_channels.remove_channel, channel.guild.id, channel.id):
+                    LOGGER.info("style_result_channel_deleted")
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("style_channel_cleanup_failed")
         if self.executions is not None:
             try:
                 if await asyncio.to_thread(self.executions.remove_channel, channel.guild.id, channel.id):
@@ -1347,6 +1365,7 @@ class YoYackClient(discord.Client):
             else:
                 outcome = await self.summary_workflow.run_style(
                     channel, lease, send, target=target, accepted_at=accepted_at,
+                    requester=interaction.user,
                 )
 
         await self.watch_gate.request(
@@ -1356,7 +1375,7 @@ class YoYackClient(discord.Client):
             unavailable_reply=lambda _notice: send(self_roast.UNAVAILABLE),
             summarize=handle,
         )
-        if outcome == "success":
+        if outcome == "success" and not noticed:
             try:
                 await interaction.delete_original_response()
             except discord.HTTPException:

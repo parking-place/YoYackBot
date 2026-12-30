@@ -21,8 +21,7 @@ class BackupError(RuntimeError):
 
 
 def backup_settings(database: Path, backup_root: Path) -> Path:
-    """Write only watch revisions, channels, cooldowns, manager roles, tones, fast mode, 처형
-    settings and server notices (0600)."""
+    """Write only server settings and summary cooldowns to a private file (0600)."""
     if not database.is_file():
         raise BackupError("Settings database unavailable")
     try:
@@ -49,6 +48,7 @@ def backup_settings(database: Path, backup_root: Path) -> Path:
                 **_manager_rows(connection),
                 "tones": _tone_rows(connection),
                 "fast_mode": _fast_rows(connection),
+                "style_channels": _style_channel_rows(connection),
                 **_execution_rows(connection),
                 "notices": _notice_rows(connection),
                 "diet": _diet_rows(connection),
@@ -113,6 +113,17 @@ def _fast_rows(connection: sqlite3.Connection) -> list[tuple[int, int]]:
         return []
     return connection.execute(
         "SELECT guild_id, updated_us FROM guild_fast_mode ORDER BY guild_id"
+    ).fetchall()
+
+
+def _style_channel_rows(connection: sqlite3.Connection) -> list[tuple[int, int, int]]:
+    """Older schema-5 databases may predate /말투분석채널."""
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_style_channels'"
+    ).fetchone() is None:
+        return []
+    return connection.execute(
+        "SELECT guild_id, channel_id, updated_us FROM guild_style_channels ORDER BY guild_id"
     ).fetchall()
 
 
@@ -222,7 +233,7 @@ def _validated_rows(data: object, key: str, columns: int) -> list[tuple[int, ...
     for row in data[key]:
         if not isinstance(row, list) or len(row) != columns:
             raise BackupError("Settings backup is invalid")
-        if any(type(value) is not int or value < 0 for value in row):
+        if any(type(value) is not int or not 0 <= value < 2**63 for value in row):
             raise BackupError("Settings backup is invalid")
         if row[0] < 1 or (columns > 2 and row[1] < 1):
             raise BackupError("Settings backup is invalid")
@@ -254,6 +265,9 @@ def restore_settings(
         )
         tones = _validated_tones(data)  # backups made before 1.3.0 have none
         fast = _validated_rows(data, "fast_mode", 2) if "fast_mode" in data else []  # before 1.3.1
+        style_channels = (
+            _validated_rows(data, "style_channels", 3) if "style_channels" in data else []
+        )
         # before 1.4.0 there are no 처형 settings
         exec_channel = (
             _validated_rows(data, "execution_channel", 3) if "execution_channel" in data else []
@@ -294,6 +308,10 @@ def restore_settings(
                 )
                 connection.executemany(
                     "INSERT INTO guild_fast_mode(guild_id, updated_us) VALUES (?, ?)", fast,
+                )
+                connection.executemany(
+                    "INSERT INTO guild_style_channels(guild_id, channel_id, updated_us) "
+                    "VALUES (?, ?, ?)", style_channels,
                 )
                 connection.executemany(
                     "INSERT INTO execution_settings(guild_id, channel_id, updated_us) VALUES (?, ?, ?)",

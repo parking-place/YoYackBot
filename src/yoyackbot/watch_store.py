@@ -324,6 +324,13 @@ class SQLiteWatchStore:
                         "guild_id INTEGER PRIMARY KEY CHECK(guild_id > 0), "
                         "updated_us INTEGER NOT NULL)"
                     )
+                    # A /말투분석 destination need not be a watched channel.
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS guild_style_channels ("
+                        "guild_id INTEGER PRIMARY KEY CHECK(guild_id > 0), "
+                        "channel_id INTEGER NOT NULL CHECK(channel_id > 0), "
+                        "updated_us INTEGER NOT NULL CHECK(updated_us >= 0))"
+                    )
                     # 1.4.0 처형: one log channel per server and the roles allowed to use /처형.
                     connection.execute(
                         "CREATE TABLE IF NOT EXISTS execution_settings ("
@@ -603,6 +610,7 @@ class SQLiteWatchStore:
                 connection.execute("DELETE FROM recent_ratings WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM guild_tones WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM guild_fast_mode WHERE guild_id=?", (guild_id,))
+                connection.execute("DELETE FROM guild_style_channels WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM execution_settings WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM execution_roles WHERE guild_id=?", (guild_id,))
                 connection.execute("DELETE FROM execution_events WHERE guild_id=?", (guild_id,))

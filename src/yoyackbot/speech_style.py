@@ -187,7 +187,7 @@ def render(
     name = safe_display_name(display_name) or "사용자"
     if _PRIVATE.search(name) or _UNSAFE.search(name):
         name = "사용자"
-    notes = [f"이 채널의 최근 메시지 {len(messages):,}개"]
+    notes = [f"요청 채널의 최근 메시지 {len(messages):,}개"]
     if len(messages) < RECENT_LIMIT:
         caution = "자료가 적어 이번 대화만 참고하시오" if len(messages) < 10 else "수집된 만큼 분석했소"
         notes.append(f"표본 부족({RECENT_LIMIT:,}개 미만) · {caution}")
