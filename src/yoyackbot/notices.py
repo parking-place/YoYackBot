@@ -315,6 +315,16 @@ _ENTRIES = (
     Notice("style.empty", "🍃 이 채널에 그 사람이 쓴 분석용 메시지가 없소."),
     Notice("style.failed", "🔬 말투를 분석하지 못했소. 잠시 후 다시 시도하시오. 🔁"),
     Notice("style.invalidated", "🛑 채널 주시나 권한이 바뀌어 말투분석을 멈추었소. 🔒"),
+    # 1.4.4o /말투분석채널
+    Notice("style_channel.default", "📍 현재 기본 설정이오. `/말투분석`을 쓴 채널에만 결과를 올리고 링크는 따로 보내지 않소."),
+    Notice("style_channel.current", "📌 말투 분석 결과는 {channel}에 올리오. 그 채널을 읽을 수 있는 회원 모두에게 공개되오. 다른 채널에서 요청하면 요청한 곳에는 링크만 남기오."),
+    Notice("style_channel.reset", "↩️ 기본 설정으로 되돌렸소. 이제 `/말투분석`을 쓴 채널에만 결과를 올리오."),
+    Notice("style_channel.conflict", "⚠️ 채널 지정과 초기화 중 하나만 고르시오."),
+    Notice("style_channel.unavailable", "🔒 결과 채널은 이 서버의 텍스트 채널이어야 하오. 요청자와 봇 모두 읽을 수 있고 봇은 글도 쓸 수 있어야 하오."),
+    Notice("style_channel.failed", "⚠️ 말투 분석 결과 채널 설정을 처리하지 못했소. 잠시 후 다시 시도하시오. 🔁"),
+    Notice("style_channel.changed", "🛑 도중에 결과 채널이 바뀌어 말투 분석을 멈췄소. 다시 요청하시오."),
+    Notice("style_channel.link", "🔗 말투 분석 결과를 확인하시오."),
+    Notice("style_channel.link_failed", "📮 말투 분석 결과는 올렸으나 요청한 채널에 링크를 남기지 못했소."),
     # 1.4.1 /사면
     Notice("pardon.done", "🕊️ {target}의 처형을 풀었소. 📝 사유: {reason}"),
     Notice("pardon.not_allowed", "🚫 사면은 처형 역할이 있는 사람이나 관리자만 할 수 있소. 🙅"),

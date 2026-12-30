@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 import discord
+from aiohttp import ClientError
 
 from yoyackbot import idiom, self_roast, speech_style, timing
 from yoyackbot.backfill import NOT_READY_NOTICE, SQLiteBackfillStore
@@ -36,7 +37,7 @@ from yoyackbot.input_files import ConversationTooLarge, InputFileError
 from yoyackbot.job_queue import QueueClosed, QueueFull, QueueWaitExpired, SummaryJobQueue
 from yoyackbot.long_range import LongRangeError
 from yoyackbot.message_store import MessageStoreError, SQLiteMessageStore
-from yoyackbot.notices import CATALOG
+from yoyackbot.notices import CATALOG, localize
 from yoyackbot.ops import (
     AuthorMetrics,
     IdiomMetrics,
@@ -50,6 +51,8 @@ from yoyackbot.rating_pool import SQLiteRecentRatings
 from yoyackbot.scope import busy_notice, shortened_notice, start_notice
 from yoyackbot.speed import SQLiteSpeedStore
 from yoyackbot.state import ActiveJob, AdmissionKind, ChannelStates, CooldownKind
+from yoyackbot.style_channel import SQLiteStyleChannelStore
+from yoyackbot.style_channel_config import result_channel
 from yoyackbot.summary_window import SUMMARY_RANGE_LABEL, SummaryInput
 from yoyackbot.tone import SQLiteToneStore
 from yoyackbot.tone_presets import find_preset
@@ -68,6 +71,14 @@ INPUT_TOO_LARGE_NOTICE = "📚 요약할 대화가 너무 많소. 기간이나 �
 
 class JobInvalidated(RuntimeError):
     """The watched-channel lease or Discord permission changed during a job."""
+
+
+class StyleChannelError(RuntimeError):
+    """Stop a report rather than publish to an unintended audience."""
+
+    def __init__(self, reason: str) -> None:
+        self.notice = CATALOG[f"style_channel.{reason}"].text
+        super().__init__(reason)
 
 
 def _busy_message(job: ActiveJob | None) -> str:
@@ -97,6 +108,7 @@ class SummaryWorkflow:
     # 1.4.2 /셀프디스: (server, person) -> monotonic time the next roast is allowed
     _roasted: dict[tuple[int, int], float] = field(default_factory=dict, init=False, repr=False)
     roast_cooldown_seconds: int = 60
+    style_channels: SQLiteStyleChannelStore | None = None
 
     @staticmethod
     async def _channel_ready(channel: discord.TextChannel, lease: ChannelLease) -> bool:
@@ -326,7 +338,7 @@ class SummaryWorkflow:
     async def run_style(
         self, channel: discord.TextChannel, lease: ChannelLease,
         send_notice: Callable[[str], Awaitable[None]], *, target: discord.Member,
-        accepted_at: datetime,
+        accepted_at: datetime, requester: discord.Member | discord.User | None = None,
     ) -> str:
         """Reserve the same channel slot as summaries, with a separate success cooldown."""
         metrics = StyleMetrics()
@@ -366,14 +378,15 @@ class SummaryWorkflow:
             # Analysis has no public start notice. Concurrent summaries can reply now.
             if admission.job is not None:
                 admission.job.announced.set()
-            report = await self._analyze_style(channel, lease, target, accepted_at, metrics)
-            if report is None:
+            result = await self._analyze_style(channel, lease, target, accepted_at, metrics, requester)
+            if result is None:
                 metrics.outcome = "empty"
                 await send_notice(CATALOG["style.empty"].text)
                 return metrics.outcome
+            report, destination = result
             try:
-                await channel.send(report, allowed_mentions=discord.AllowedMentions.none())
-            except (discord.DiscordException, OSError):
+                posted = await destination.send(report, allowed_mentions=discord.AllowedMentions.none())
+            except (discord.DiscordException, ClientError, OSError):
                 metrics.outcome = "post_error"
                 await send_notice(failed)
                 return metrics.outcome
@@ -387,6 +400,20 @@ class SummaryWorkflow:
             except CooldownStoreError:
                 # The channel already received the report. Do not announce a failure.
                 LOGGER.warning("style_cooldown_write_failed")
+            if destination.id != channel_id:
+                # The report was delivered. A failed jump link should never repost or refund it.
+                link = f"<{posted.jump_url}>"
+                label = localize(guild_id, CATALOG["style_channel.link"].text)
+                try:
+                    await channel.send(
+                        f"{label} {link}", allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except (discord.DiscordException, ClientError, OSError):
+                    LOGGER.warning("style_result_link_failed")
+                    await send_notice(CATALOG["style_channel.link_failed"].text + "\n" + link)
+        except StyleChannelError as exc:
+            metrics.outcome = "invalidated"
+            await send_notice(exc.notice)
         except JobInvalidated:
             metrics.outcome = "invalidated"
             await send_notice(CATALOG["style.invalidated"].text)
@@ -419,11 +446,22 @@ class SummaryWorkflow:
                 self._jobs.discard(task)
         return metrics.outcome
 
+    async def _style_channel_id(self, guild_id: int) -> int | None:
+        if self.style_channels is None:
+            return None
+        try:
+            return await asyncio.to_thread(self.style_channels.get, guild_id)
+        except sqlite3.Error as exc:
+            LOGGER.warning("style_channel_read_failed")
+            raise StyleChannelError("failed") from exc
+
     async def _analyze_style(
         self, channel: discord.TextChannel, lease: ChannelLease, target: discord.Member,
-        accepted_at: datetime, metrics: StyleMetrics,
-    ) -> str | None:
+        accepted_at: datetime, metrics: StyleMetrics, requester: discord.Member | discord.User | None,
+    ) -> tuple[str, discord.TextChannel] | None:
         guild_id, channel_id = lease.guild_id, lease.channel_id
+        configured = await self._style_channel_id(guild_id)
+        redirected = configured is not None and configured != channel_id
         if self.readiness is not None and not await self.readiness(guild_id, channel_id):
             raise BackfillNotReady("Cache or Gateway is not ready")
         generation = await self.collector.generation(guild_id, channel_id)
@@ -442,6 +480,10 @@ class SummaryWorkflow:
             if self.readiness is not None and not await self.readiness(guild_id, channel_id):
                 raise BackfillNotReady("Cache or Gateway is no longer ready")
             await self.collector.validate_selection(guild_id, channel_id, generation, messages)
+            if await self._style_channel_id(guild_id) != configured:
+                raise StyleChannelError("changed")
+            if redirected and result_channel(channel.guild, configured, requester) is None:
+                raise StyleChannelError("unavailable")
             return True
 
         if not await can_continue():
@@ -456,9 +498,19 @@ class SummaryWorkflow:
             ),
             guild_id=guild_id, size=len(messages), metrics=metrics, can_continue=can_continue,
         )
+        if redirected:
+            # This client disables the member cache. Recheck the caller's roles after the model.
+            assert requester is not None
+            try:
+                requester = await channel.guild.fetch_member(requester.id)
+            except (discord.DiscordException, ClientError, OSError) as exc:
+                raise StyleChannelError("unavailable") from exc
         if not await can_continue():
             raise JobInvalidated
-        return report
+        destination = result_channel(channel.guild, configured, requester) if redirected else channel
+        if destination is None:
+            raise StyleChannelError("unavailable")
+        return report, destination
 
     async def run_self_roast(
         self, guild_id: int, channel: discord.TextChannel, user_id: int, lease: ChannelLease,
@@ -968,4 +1020,5 @@ def build_workflow(
         ),
         tones=SQLiteToneStore(settings.database_path),
         speeds=SQLiteSpeedStore(settings.database_path),
+        style_channels=SQLiteStyleChannelStore(settings.database_path),
     )
