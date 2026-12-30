@@ -339,7 +339,7 @@ class SummaryWorkflow:
 
     async def run_praise(
         self, channel: discord.TextChannel, lease: ChannelLease, target_id: int,
-        send_notice: Callable[[str], Awaitable[None]],
+        send_notice: Callable[[str], Awaitable[None]], *, requested_at: datetime,
     ) -> None:
         """Praise one live message. A strict reply prevents an orphan post on deletion."""
         guild_id, channel_id = lease.guild_id, lease.channel_id
@@ -357,15 +357,26 @@ class SummaryWorkflow:
             )
 
         async def original() -> tuple[str, datetime | None]:
-            if not await allowed():
-                raise JobInvalidated
             message = await channel.fetch_message(target_id)
             if (
                 message.id != target_id or message.channel.id != channel_id
                 or message.guild is None or message.guild.id != guild_id
+                or (message.edited_at is not None and message.edited_at > requested_at)
+                or not await allowed()
             ):
                 raise JobInvalidated
             return message.content, message.edited_at
+
+        async def generate() -> tuple[tuple[str, datetime | None], str] | None:
+            # Read only once the queue grants a slot. Cached text may predate a deletion.
+            fast = await self._fast(guild_id, metrics)
+            tone = await self._author_tone(guild_id, metrics)
+            snapshot = await original()
+            content, _ = snapshot
+            if not content.strip():
+                return None
+            timing.mark("collected")
+            return snapshot, await self.engine.praise(content, tone=tone, fast=fast)
 
         try:
             if self.closing:
@@ -379,21 +390,15 @@ class SummaryWorkflow:
             timing.mark("admitted")
             if admission.job is not None:
                 admission.job.announced.set()
-            # The cache may predate an offline edit or deletion. Never consult channel history.
-            snapshot = await original()
-            content, _ = snapshot
-            if not content.strip():
+            result = await self._guarded_model(
+                generate, guild_id=guild_id, size=1, metrics=metrics, can_continue=allowed,
+            )
+            if result is None:
                 metrics.outcome = "empty"
                 await send_notice(CATALOG["praise.empty"].text)
                 return
-            timing.mark("collected")
-            fast = await self._fast(guild_id, metrics)
-            tone = await self._author_tone(guild_id, metrics)
-            text = await self._guarded_model(
-                lambda: self.engine.praise(content, tone=tone, fast=fast),
-                guild_id=guild_id, size=1, metrics=metrics, can_continue=allowed,
-            )
-            if await original() != snapshot or not await allowed():
+            snapshot, text = result
+            if not await allowed() or await original() != snapshot:
                 raise JobInvalidated
             await channel.send(
                 text, reference=discord.MessageReference(

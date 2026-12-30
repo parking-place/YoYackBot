@@ -1271,6 +1271,7 @@ class YoYackClient(discord.Client):
         """A same-channel reply selects one message, never a range or surrounding chat."""
         assert message.guild is not None
         guild_id, channel_id = message.guild.id, message.channel.id
+        requested_at = getattr(message, "created_at", None) or self.clock()
 
         async def send(notice: str) -> None:
             try:
@@ -1292,7 +1293,7 @@ class YoYackClient(discord.Client):
             if workflow is None:
                 await send(UNAVAILABLE_NOTICE)
                 return
-            await workflow.run_praise(message.channel, lease, target_id, send)
+            await workflow.run_praise(message.channel, lease, target_id, send, requested_at=requested_at)
 
         await self.watch_gate.request(
             guild_id, channel_id, is_help=False, help_reply=lambda: send(CATALOG["praise.usage"].text),

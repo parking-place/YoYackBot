@@ -209,3 +209,30 @@ def test_queue_full_releases_channel_for_retry_with_server_tone(ctx):
 
     asyncio.run(scenario())
     assert "해병님" in ctx.runner.calls[0][0] and ctx.channel.send.await_args.args[0] == ANSWER
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_no_stale_model_input_when_the_message_changes_in_the_queue(ctx, deleted):
+    async def scenario():
+        workflow = ctx.client._get_workflow()
+        workflow.queue = SummaryJobQueue()
+        ctx.command.created_at = NOW - timedelta(seconds=1)
+        try:
+            async with await workflow.queue.acquire():
+                request = asyncio.create_task(ctx.client.on_message(ctx.command))
+                async with asyncio.timeout(5):
+                    while (await workflow.queue.snapshot())[1] != 1:
+                        await asyncio.sleep(0.01)
+                ctx.channel.fetch_message.assert_not_awaited()
+                if deleted:
+                    ctx.channel.fetch_message.side_effect = discord.NotFound(MISSING, "deleted")
+                else:
+                    ctx.original.edited_at = NOW
+            await request
+            assert not ctx.runner.calls
+            assert ctx.channel.send.await_args.args[0] == CATALOG["praise.unavailable"].text
+            assert await workflow.states.active(1, 2) is None
+        finally:
+            await ctx.client.close()
+
+    asyncio.run(scenario())
