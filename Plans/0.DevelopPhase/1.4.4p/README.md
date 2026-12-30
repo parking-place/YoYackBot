@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-style-preview.md) | 미리보기와 대상자 멘션, 검증과 배포 | PUSH_PENDING |
+| [P1](01-style-preview.md) | 미리보기와 대상자 멘션, 검증과 배포 | DONE |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)
