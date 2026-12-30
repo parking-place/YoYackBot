@@ -38,7 +38,7 @@ def install_style_channel_command(
 ) -> None:
     @tree.command(name="말투분석채널", description="말투 분석 결과 채널을 지정하거나 현재 설정을 확인하오")
     @app_commands.describe(
-        채널="결과를 공개할 텍스트 채널. 다른 채널에서 분석하면 그곳에는 링크만 남기오",
+        채널="전체 결과를 공개할 텍스트 채널. 다른 채널에서 요청하면 그곳에 대상자 멘션과 한줄평, 링크를 남기오",
         초기화="참을 선택하면 명령을 쓴 채널에 결과만 올리는 기본값으로 돌아가오",
     )
     @bot_command(roles)
@@ -81,4 +81,4 @@ def install_style_channel_command(
             LOGGER.warning("style_channel_settings_failed")
             await reply("failed")
             return
-        await reply("current", channel=f"<#{channel_id}>")
+        await reply("routed", channel=f"<#{channel_id}>")

@@ -48,9 +48,11 @@ def test_real_terra_arguments_measured_counts_graph_and_invented_examples(tmp_pa
         row(7, "아니 그건 맞지ㅋㅋㅋㅋ"),
         row(88, "헉 <@!123456789> <#12345> <@&12345> https://example.org/abc <a:emoji:1234>"),
     ]
-    result = asyncio.run(engine_for(tmp_path, runner).analyze_style(
+    report = asyncio.run(engine_for(tmp_path, runner).analyze_style(
         messages, tone="존댓말로 예의를 갖추세요", display_name="새별명", fast=True,
     ))
+    result = report.text
+    assert report.count == len(messages) and report.quip == REPORT["quip"]
     assert runner.profiles == [(TERRA, "high", True)]
     _, block, prompt = runner.calls[0]
     assert [x["quick"] for x in block] == [False, True, True, False]
@@ -85,9 +87,10 @@ def test_real_terra_arguments_measured_counts_graph_and_invented_examples(tmp_pa
 
 def test_one_message_and_an_invalid_response_then_one_correction(tmp_path):
     runner = Recording(tmp_path, ["```", VALID])
-    result = asyncio.run(engine_for(tmp_path, runner).analyze_style(
+    report = asyncio.run(engine_for(tmp_path, runner).analyze_style(
         [row(1, "안녕")], tone=None, display_name="@everyone **테스트**",
     ))
+    result = report.text
     assert runner.profiles == [(TERRA, "high", False)] * 2
     assert "앞선 응답" not in runner.calls[0][2] and "앞선 응답" in runner.calls[1][2]
     assert len(set(runner.workspaces)) == 2 and not any(p.exists() for p in runner.workspaces)
@@ -98,16 +101,19 @@ def test_one_message_and_an_invalid_response_then_one_correction(tmp_path):
 def test_frequent_replies_only_display_approved_expressions():
     texts = ["잠만", "넵", "넵", "미공개", "미공개", "미공개"]
     messages = [row(i, text) for i, text in enumerate(texts)]
-    result = speech_style.render(VALID, messages, "별빛", clipped=False)
+    report = speech_style.render(VALID, messages, "별빛", clipped=False)
+    assert report is not None
+    result = report.text
     assert "`넵` 한마디 **2개** (33.3%)" in result and "미공개" not in result
 
 
 def test_long_text_keeps_both_ends_of_all_300_rows_and_reports_sampling(tmp_path):
     runner = Recording(tmp_path, [VALID])
     messages = [row(i, f"앞{i} " + "아" * 1000 + f" 뒤{i}") for i in range(300)]
-    result = asyncio.run(engine_for(tmp_path, runner).analyze_style(
+    report = asyncio.run(engine_for(tmp_path, runner).analyze_style(
         messages, tone=None, display_name="별빛",
     ))
+    result = report.text
     block = runner.calls[0][1]
     assert len(block) == 300
     for i, item in enumerate(block):
@@ -195,9 +201,10 @@ def test_high_on_both_style_attempts_does_not_change_summary_profile(tmp_path):
 def test_all_two_thousand_rows_survive_clipping_and_statistics_use_full_text(tmp_path):
     runner = Recording(tmp_path, [VALID])
     messages = [row(i, f"시작{i} " + "가" * 200 + " ㅋㅋ? " + "끝" * 200 + f" 뒤{i}") for i in range(2000)]
-    result = asyncio.run(engine_for(tmp_path, runner).analyze_style(
+    report = asyncio.run(engine_for(tmp_path, runner).analyze_style(
         messages, tone=None, display_name="별빛",
     ))
+    result = report.text
     block = runner.calls[0][1]
     assert len(block) == 2000
     for i, item in enumerate(block):

@@ -1,6 +1,7 @@
 """Server-only result routing through the registered commands, with no Discord traffic."""
 
 import asyncio
+import json
 import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,9 +10,10 @@ import discord
 import pytest
 from aiohttp import ClientError
 from test_channel_config import interaction as manage
+from test_p3_input_budget import fill
 from test_p130_idiom import NOW, Runner, context
 from test_p134_idiom_slash import interaction, posted, private
-from test_p144l_style_model import VALID
+from test_p144l_style_model import REPORT, VALID
 from test_p144l_style_slash import member
 
 from yoyackbot.channel_config import GUILD_ONLY, NOT_ALLOWED
@@ -55,12 +57,12 @@ async def settings(ctx, *, 채널=None, 초기화=False, **who):
     return request
 
 
-async def analyze(ctx):
+async def analyze(ctx, *, uid=7):
     request = interaction(ctx)
     request.user.guild = ctx.guild
     if not hasattr(ctx.guild, "fetch_member"):
         ctx.guild.fetch_member = AsyncMock(return_value=request.user)
-    await ctx.client.tree.get_command("말투분석").callback(request, member(ctx))
+    await ctx.client.tree.get_command("말투분석").callback(request, member(ctx, uid))
     return request
 
 
@@ -76,7 +78,7 @@ def test_private_configuration_status_conflict_and_reset(ctx, permission):
     async def scenario():
         assert private(await settings(ctx, **permission)) == [notice("default")]
         saved = await settings(ctx, 채널=ctx.dest, **permission)
-        assert private(saved) == [notice("current").format(channel="<#91>")]
+        assert private(saved) == [notice("routed").format(channel="<#91>")]
         assert private(await settings(ctx, **permission)) == private(saved)
         assert private(await settings(ctx, 채널=ctx.dest, 초기화=True, **permission)) == [notice("conflict")]
         assert SQLiteStyleChannelStore(ctx.path).get(1) == 91 and ctx.store.get(2) is None
@@ -124,26 +126,70 @@ def test_unusable_destination_never_saves_or_triggers_analysis(ctx, bad):
 
 
 @pytest.mark.parametrize("destination", [None, 2, 91])
-def test_exact_message_link_in_source_only_when_routed_and_cooldown_stays_here(ctx, destination):
+def test_targeted_preview_only_when_routed_and_cooldown_stays_here(ctx, destination):
     ctx.store.set(1, destination)
     request = asyncio.run(analyze(ctx))
     assert not private(request)
     request.delete_original_response.assert_awaited_once()
-    assert [m["body"] for m in ctx.runner.calls[0][1]] == ["대화 3", "대화 6"]
+    (_, rows), = ctx.runner.calls
+    assert [m["body"] for m in rows] == ["대화 3", "대화 6"]
     ctx.channel.send.assert_awaited_once()
+    mentions = ctx.channel.send.await_args.kwargs["allowed_mentions"]
     if destination == 91:
         ctx.dest.send.assert_awaited_once()
-        assert "현재별명님의 말투 분석" in ctx.dest.send.await_args.args[0]
-        assert posted(ctx) == [f"{notice('link')} <{JUMP}>"]
+        report = ctx.dest.send.await_args.args[0]
+        assert "현재별명님의 말투 분석" in report and "<@" not in report
+        assert REPORT["quip"] in report
+        preview, = posted(ctx)
+        assert preview == (
+            "🧬 **<@7>님의 말투를 해부했소!**\n📊 메시지 2개 분석 완료 · 표본 부족\n\n"
+            f"> {REPORT['quip']}\n\n🔗 **[전체 분석 결과 보기]({JUMP})**"
+        )
+        assert ctx.channel.send.await_args.kwargs["suppress_embeds"] is True
+        assert [user.id for user in mentions.users] == [7]
+        assert not mentions.roles and not mentions.everyone and not mentions.replied_user
         assert ctx.dest.send.await_args.kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
         ctx.guild.fetch_member.assert_awaited_once_with(request.user.id)
     else:
         assert "현재별명님의 말투 분석" in posted(ctx)[0] and "discord.com" not in posted(ctx)[0]
+        assert mentions.to_dict() == discord.AllowedMentions.none().to_dict()
         ctx.guild.fetch_member.assert_not_awaited()
         ctx.dest.send.assert_not_awaited()
-    assert ctx.channel.send.await_args.kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
     assert ctx.cooldown.remaining(1, 2, NOW) == 60 and ctx.cooldown.remaining(1, 91, NOW) == 0
     assert private(asyncio.run(analyze(ctx))) == [CATALOG["style.cooldown"].text.format(seconds=60)]
+    ctx.channel.send.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("available", "selected"), [(1999, 1999), (2001, 2000)])
+def test_preview_uses_actual_sample_and_selected_member(ctx, available, selected):
+    ctx.store.set(1, 91)
+    fill(ctx.path, available * 4, body="합성 대화")  # Every fourth row belongs to member 3.
+    assert not private(asyncio.run(analyze(ctx, uid=3)))
+    (_, rows), = ctx.runner.calls
+    assert len(rows) == selected
+    preview, = posted(ctx)
+    assert "<@3>" in preview and preview.count("<@") == 1
+    assert [u.id for u in ctx.channel.send.await_args.kwargs["allowed_mentions"].users] == [3]
+    for text in (preview, ctx.dest.send.await_args.args[0]):
+        assert f"메시지 {selected:,}개" in text
+        assert ("표본 부족" in text) == (selected < 2000)
+
+
+def test_marine_preview_uses_only_the_corrected_escaped_quip(ctx):
+    ctx.store.set(1, 91)
+    BOOK.set(1, preset_notices("marine"))
+    ctx.runner.answers = [
+        json.dumps({**REPORT, "quip": "<@9> @everyone"}),
+        json.dumps({**REPORT, "quip": "마침표 대신 **웃음**을 찍습니다!"}),
+    ]
+    assert not private(asyncio.run(analyze(ctx)))
+    assert len(ctx.runner.calls) == 2
+    preview, = posted(ctx)
+    assert "해병님" in preview and preview.count(JUMP) == 1
+    assert "<@7>" in preview and preview.count("@") == 1
+    ctx.dest.send.assert_awaited_once()
+    for text in (preview, ctx.dest.send.await_args.args[0]):
+        assert r"> 마침표 대신 \*\*웃음\*\*을 찍습니다!" in text
 
 
 def test_error_sending_report_is_private_and_retriable(ctx):
@@ -161,6 +207,8 @@ def test_error_sending_link_keeps_private_link_report_and_cooldown(ctx, failure)
     ctx.channel.send.side_effect = failure("synthetic")
     request = asyncio.run(analyze(ctx))
     assert private(request) == [notice("link_failed") + "\n<" + JUMP + ">"]
+    mentions = request.edit_original_response.await_args.kwargs["allowed_mentions"]
+    assert mentions.to_dict() == discord.AllowedMentions.none().to_dict()
     request.delete_original_response.assert_not_awaited()
     ctx.dest.send.assert_awaited_once()
     assert ctx.cooldown.remaining(1, 2, NOW) == 60
@@ -211,8 +259,11 @@ def test_server_presets_keep_the_actual_destination_and_link(ctx):
     for preset in PRESETS:
         table = preset_notices(preset.key)
         BOOK.set(1, table)
-        text = notice("current").format(channel="<#91>")
-        assert localize(1, text) == table["style_channel.current"].format(channel="<#91>")
+        text = notice("routed").format(channel="<#91>")
+        assert localize(1, text) == table["style_channel.routed"].format(channel="<#91>")
+        title = notice("preview").format(target="<@7>")
+        assert localize(1, title) == table["style_channel.preview"].format(target="<@7>")
+        assert localize(1, title).count("<@7>") == 1
         assert localize(1, notice("link_failed") + "\n<" + JUMP + ">").endswith("<" + JUMP + ">")
 
 

@@ -37,7 +37,7 @@ from yoyackbot.input_files import ConversationTooLarge, InputFileError
 from yoyackbot.job_queue import QueueClosed, QueueFull, QueueWaitExpired, SummaryJobQueue
 from yoyackbot.long_range import LongRangeError
 from yoyackbot.message_store import MessageStoreError, SQLiteMessageStore
-from yoyackbot.notices import CATALOG, localize
+from yoyackbot.notices import CATALOG
 from yoyackbot.ops import (
     AuthorMetrics,
     IdiomMetrics,
@@ -385,7 +385,9 @@ class SummaryWorkflow:
                 return metrics.outcome
             report, destination = result
             try:
-                posted = await destination.send(report, allowed_mentions=discord.AllowedMentions.none())
+                posted = await destination.send(
+                    report.text, allowed_mentions=discord.AllowedMentions.none(),
+                )
             except (discord.DiscordException, ClientError, OSError):
                 metrics.outcome = "post_error"
                 await send_notice(failed)
@@ -401,16 +403,20 @@ class SummaryWorkflow:
                 # The channel already received the report. Do not announce a failure.
                 LOGGER.warning("style_cooldown_write_failed")
             if destination.id != channel_id:
-                # The report was delivered. A failed jump link should never repost or refund it.
-                link = f"<{posted.jump_url}>"
-                label = localize(guild_id, CATALOG["style_channel.link"].text)
+                # Only the preview can ping the selected member, never the full report or fallback.
                 try:
                     await channel.send(
-                        f"{label} {link}", allowed_mentions=discord.AllowedMentions.none(),
+                        report.preview(guild_id, target.id, posted.jump_url),
+                        allowed_mentions=discord.AllowedMentions(
+                            users=[target], roles=False, everyone=False, replied_user=False,
+                        ),
+                        suppress_embeds=True,
                     )
                 except (discord.DiscordException, ClientError, OSError):
                     LOGGER.warning("style_result_link_failed")
-                    await send_notice(CATALOG["style_channel.link_failed"].text + "\n" + link)
+                    await send_notice(
+                        CATALOG["style_channel.link_failed"].text + f"\n<{posted.jump_url}>",
+                    )
         except StyleChannelError as exc:
             metrics.outcome = "invalidated"
             await send_notice(exc.notice)
@@ -458,7 +464,7 @@ class SummaryWorkflow:
     async def _analyze_style(
         self, channel: discord.TextChannel, lease: ChannelLease, target: discord.Member,
         accepted_at: datetime, metrics: StyleMetrics, requester: discord.Member | discord.User | None,
-    ) -> tuple[str, discord.TextChannel] | None:
+    ) -> tuple[speech_style.StyleReport, discord.TextChannel] | None:
         guild_id, channel_id = lease.guild_id, lease.channel_id
         configured = await self._style_channel_id(guild_id)
         redirected = configured is not None and configured != channel_id
