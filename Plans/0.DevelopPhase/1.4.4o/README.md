@@ -8,6 +8,6 @@
 
 | 단계 | 범위 | 상태 |
 |---|---|---|
-| [P1](01-style-channel.md) | 결과 채널 설정, 게시와 링크 전달, 검증과 배포 | IN_PROGRESS |
+| [P1](01-style-channel.md) | 결과 채널 설정, 게시와 링크 전달, 검증과 배포 | PUSH_PENDING |
 
 [진행 상황](STATUS.md) · [검사 목록](TEST_MATRIX.md)

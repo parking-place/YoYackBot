@@ -4,4 +4,4 @@
 
 | 단계 | 목표 | 상태 | 증거 |
 |---|---|---|---|
-| [1.4.4o-P1](01-style-channel.md) | 말투 분석 결과 채널 설정 | IN_PROGRESS | 진행 중 |
+| [1.4.4o-P1](01-style-channel.md) | 말투 분석 결과 채널 설정 | PUSH_PENDING | [검증 자료](../evidence/1.4.4o-P1.md) |
