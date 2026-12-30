@@ -19,7 +19,7 @@ SUMMARY_EFFORT = "medium"
 CALL_MODELS = frozenset({REQUIRED_MODEL, TERRA_MODEL})
 # low is the default; operators may raise it to medium in the service environment.
 ALLOWED_EFFORTS = frozenset({"low", "medium"})
-# 1.4.0 user decision: rewriting a server's notices runs at high; only per call, never configured.
+# Notice rewrites and style analysis use high for individual calls only.
 CALL_EFFORTS = ALLOWED_EFFORTS | {"high"}
 # 1.3.1 `/속도 설정`: the model catalog's "Fast" tier (1.5x speed) for servers that turn it on.
 FAST_SERVICE_TIER = "priority"

@@ -12,7 +12,7 @@ STAGE_NAMES = {
     "received": "명령 수신", "admitted": "접수(슬롯·쿨타임 통과)", "start_notice": "시작 안내 전송",
     "collected": "메시지 조회 완료", "queued": "모델 대기열 확보", "posted": "게시 완료",
 }
-RETRIES = {"summary_retry", "candidates_retry", "idiom_candidates_retry"}
+RETRIES = {"summary_retry", "candidates_retry", "idiom_candidates_retry", "style_retry"}
 
 
 def timings(lines):

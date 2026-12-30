@@ -40,17 +40,19 @@ async def analyze(ctx, notice, *, user=3):
     )
 
 
-def test_last_300_eligible_messages_only_with_server_nickname_and_tone(ctx, caplog):
+def test_last_2000_eligible_messages_only_with_server_nickname_and_tone(ctx, caplog):
     caplog.set_level(logging.INFO)
-    # 302 interleaved messages by each of four speakers.
-    fill(ctx.path, 1208, body="합성 대화")
+    # 2,002 interleaved messages by each of four speakers. The summary limit is 1,000.
+    fill(ctx.path, 8_008, body="합성 대화")
     cache(ctx, [
-        replace(ROW, message_id=2001, content="  \t!!요약좀 3시간"),
-        replace(ROW, message_id=2002, content="  \n\t ", has_attachment=True),
-        replace(ROW, message_id=2003, guild_id=22),
-        replace(ROW, message_id=2004, channel_id=55),
-        replace(ROW, message_id=2005, created_at=NOW),
-        replace(ROW, message_id=2006, author_id=4),
+        replace(ROW, message_id=8009, content="  \t!!요약좀 3시간"),
+        replace(ROW, message_id=8010, content="  \n\t ", has_attachment=True),
+        replace(ROW, message_id=8011, guild_id=22),
+        replace(ROW, message_id=8012, channel_id=55),
+        replace(ROW, message_id=8013, created_at=NOW),
+        replace(ROW, message_id=8014, author_id=4),
+        replace(ROW, message_id=8015, content="\u3000\u00a0\t\u2009"),
+        replace(ROW, message_id=8016, content="\u00a0 \u3000!!요약좀"),
     ])
     tone = BY_KEY["marine"].tone
     ctx.workflow.tones.save(1, tone, expected_version=0)
@@ -61,7 +63,7 @@ def test_last_300_eligible_messages_only_with_server_nickname_and_tone(ctx, capl
     ctx.channel.history.assert_not_called()
     ctx.engine.analyze_style.assert_awaited_once()
     args, kwargs = ctx.engine.analyze_style.await_args
-    assert [m.message_id for m in args[0]] == list(range(9, 1209, 4))
+    assert [m.message_id for m in args[0]] == list(range(9, 8009, 4))
     assert kwargs["tone"] == tone and kwargs["display_name"] == "별빛" and kwargs["fast"]
     ctx.channel.send.assert_awaited_once()
     post = ctx.channel.send.await_args
@@ -74,12 +76,18 @@ def test_last_300_eligible_messages_only_with_server_nickname_and_tone(ctx, capl
 def test_empty_history_can_retry_with_even_one_retained_message_older_than_a_week(ctx):
     async def scenario():
         notice = AsyncMock()
-        cache(ctx, [replace(ROW, author_id=4)])
+        cache(ctx, [
+            replace(ROW, author_id=4),
+            replace(ROW, message_id=2001, content="\u3000"),
+            replace(ROW, message_id=2002, content="\u2002!!명령어"),
+        ])
         assert await analyze(ctx, notice) == "empty"
         notice.assert_awaited_once()
         ctx.engine.analyze_style.assert_not_awaited()
         ctx.channel.send.assert_not_awaited()
-        cache(ctx, [replace(ROW, message_id=51, created_at=NOW - timedelta(days=12))])
+        cache(ctx, [replace(
+            ROW, message_id=51, content="\u3000안녕", created_at=NOW - timedelta(days=12),
+        )])
         assert await analyze(ctx, notice) == "success"
         assert [m.message_id for m in ctx.engine.analyze_style.await_args.args[0]] == [51]
         ctx.channel.send.assert_awaited_once()
@@ -87,19 +95,26 @@ def test_empty_history_can_retry_with_even_one_retained_message_older_than_a_wee
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("change", ["pending", "edited", "deleted", "unwatched", "reconnect"])
-def test_analysis_checks_cache_before_model_and_again_before_post(ctx, change):
+@pytest.mark.parametrize(("change", "position"), [
+    ("pending", 2000),
+    # The final row of each 500-message validation batch must still be protected.
+    ("edited", 500), ("edited", 1000), ("edited", 1500), ("edited", 2000),
+    ("deleted", 2000), ("unwatched", None), ("reconnect", None),
+])
+def test_analysis_checks_cache_before_model_and_again_before_post(ctx, change, position):
     async def scenario():
-        cache(ctx, [ROW])
+        fill(ctx.path, 8_000, body="합성 대화")
         messages = ctx.workflow.collector.messages
+        message_id = (position - 1) * 4 + 1 if position else None
         if change == "pending":
-            messages.update_content(1, 2, ROW.message_id, "확인 중", edited_at=None, cached_at=NOW)
+            messages.update_content(1, 2, message_id, "확인 중", edited_at=None, cached_at=NOW)
 
-        async def generate(*_args, **_kwargs):
+        async def generate(selected, **_kwargs):
+            assert len(selected) == 2_000
             if change == "edited":
-                messages.update_content(1, 2, ROW.message_id, "수정", edited_at=NOW, cached_at=NOW)
+                assert messages.update_content(1, 2, message_id, "수정", edited_at=NOW, cached_at=NOW)
             elif change == "deleted":
-                messages.delete_many(1, 2, {ROW.message_id})
+                assert messages.delete_many(1, 2, {message_id}) == 1
             elif change == "unwatched":
                 ctx.workflow.collector.watches.replace(1, frozenset())
             elif change == "reconnect":

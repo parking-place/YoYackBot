@@ -6,6 +6,8 @@ import secrets
 import time
 from dataclasses import dataclass, field
 
+from yoyackbot.domain import STYLE_MESSAGE_LIMIT
+
 LOGGER = logging.getLogger("yoyackbot.metrics")
 
 
@@ -165,7 +167,7 @@ class StyleMetrics(AuthorMetrics):
             "event": "style_request",
             "request_id": self.request_id,
             "outcome": self.outcome if self.outcome in outcomes else "unexpected",
-            "messages": min(300, max(0, self.messages)),
+            "messages": min(STYLE_MESSAGE_LIMIT, max(0, self.messages)),
             "speed": self.speed if self.speed in {"standard", "fast"} else "standard",
             "tone": self.tone if self.tone in {"default", "preset", "custom"} else "default",
             "model_ms": max(0, self.model_ms),
